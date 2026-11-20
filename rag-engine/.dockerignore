@@ -1,0 +1,14 @@
+# rag-engine 构建上下文排除（RAG-SPLIT-P1A）。
+# Dockerfile `COPY . .`（L14）以 rag-engine/ 自身为 context，本地 .venv、
+# 缓存与版本库元数据均不入镜像（迁移前无 .dockerignore，会吞本地工件）。
+.git
+.gitignore
+.dockerignore
+
+.venv
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache

@@ -1,0 +1,16 @@
+# rag-engine 自含 lint 配置（RAG-SPLIT-P1A，ADR 0001 盘点 #10）。
+# 承接 monorepo ruff.toml 中 rag-engine 条目，路径改为相对本目录：
+# protoc 生成物不参与 lint；tests 在导入 app.* 前安装可选依赖 stub，故豁免 E402。
+# lint.select 显式对齐 ruff 默认规则集（E4/E7/E9/F），避免不同 ruff 版本默认值漂移。
+exclude = [
+  "app/grpc/*_pb2.py",
+  "app/grpc/*_pb2.pyi",
+  "app/grpc/*_pb2_grpc.py",
+  ".venv",
+]
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+"tests/test_*.py" = ["E402"]
