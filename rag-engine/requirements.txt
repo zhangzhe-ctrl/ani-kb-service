@@ -1,0 +1,30 @@
+# rag-engine dependencies (Python 3.11 + FastAPI + gRPC)
+# Pinned to versions verified in the local dev environment (ADR 0001 §二-R4/R5).
+fastapi==0.139.0
+uvicorn[standard]==0.29.0
+pydantic-settings==2.14.2
+httpx==0.28.1
+# LlamaIndex minimal: DoclingReader only (parse_service Word/Excel/PPT). The
+# chunker is a self-contained pure-Python implementation and does NOT import
+# llama_index (see chunk_service._make_default_splitter). All other LlamaIndex
+# packages were removed in Issue #039 (RAG refactor Step 11 — delete old path).
+llama-index-core==0.14.23
+llama-index-readers-docling==0.4.2
+# Embedding model is served by the AI inference service (vLLM/sglang OpenAI
+# compatible /v1/embeddings). We use a thin custom adapter backed by the
+# ``openai`` SDK rather than llama-index-embeddings-openai.
+openai==2.53.0
+# PyMuPDF for lightweight PDF text + image extraction (no model download).
+pymupdf==1.28.0
+# Office document parsing (Word/Excel/PPT image extraction in parse_service +
+# server.py). Previously transitive deps of the full llama-index package.
+python-docx==1.2.0
+openpyxl==3.1.5
+python-pptx==1.0.2
+# gRPC server (Parse/Embed/Generate/GenerateStream RPCs) + generated stubs.
+# Pinned to match the stub-generation toolchain (see kb-service
+# docs/specs/proto-contract.md) so runtime protobuf/grpcio agree with the
+# generated code.
+grpcio==1.83.0
+grpcio-tools==1.83.0
+protobuf==7.35.1

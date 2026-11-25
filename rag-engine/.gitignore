@@ -1,0 +1,10 @@
+# rag-engine 本地工件排除（RAG-SPLIT-P1A，独立于 kb 仓根 .gitignore）。
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# 本地环境文件（可能含凭据）；模板 .env.example 由 #004 建立
+.env
