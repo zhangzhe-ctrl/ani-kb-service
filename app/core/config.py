@@ -138,11 +138,10 @@ class Settings(BaseSettings):
     nats_parse_durable: str = "kb-parse-consumer"
     nats_rebuild_durable: str = "kb-rebuild-consumer"
 
-    # P1 #24: kb-service rebuild consumer flag (default ON since the new
-    # platform always provisions NATS; outbox gives at-least-once delivery,
-    # so events stay queued safely if NATS is absent). Explicitly set the
-    # env to "false" to disable.
-    kb_rebuild_consumer_enabled: bool = True
+    # P1 #24: kb-service rebuild consumer flag (default OFF). When False
+    # the consumer does not start; rebuild outbox events stay queued until
+    # the flag is enabled (at-least-once via the outbox, no loss).
+    kb_rebuild_consumer_enabled: bool = False
 
     # Valkey (session cache) — maps to env VALKEY_URL. AliasChoices keeps
     # the legacy REDIS_URL readable (same AliasChoices precedent as

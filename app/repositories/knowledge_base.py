@@ -139,24 +139,15 @@ async def list_kbs(
     limit: int = 20,
     cursor: str | None = None,
     status: str | None = None,
-    name: str | None = None,
-    id: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """List knowledge_bases with cursor pagination (tenant-scoped, #054).
 
     Returns (rows, total). Cursor is the `id` of the last row of the previous
     page (lexicographic UUID ordering). Soft-deleted rows (status='deleted')
-    are excluded from both the page and the total. Optional filters narrow
-    both the page and the total identically:
-
-    - ``status``: exact match (active | rebuilding)
-    - ``name``: case-insensitive substring match
-    - ``id``: exact UUID match (already validated by the servicer)
+    are excluded from both the page and the total. A non-empty ``status``
+    (active | rebuilding) additionally narrows both to that exact status.
     """
     status = (status or "").strip()
-    name = (name or "").strip()
-    # None means "no id filter"; an empty string is also treated as absent.
-    kb_id = uuid.UUID(id) if id else None
     async with conn.transaction():
         await set_tenant_context(conn, tenant_id)
         total = await conn.fetchval(
@@ -164,13 +155,9 @@ async def list_kbs(
             SELECT count(*) FROM knowledge_bases
              WHERE tenant_id = $1 AND status <> 'deleted'
                AND ($2 = '' OR status = $2)
-               AND ($3 = '' OR strpos(lower(name), lower($3)) > 0)
-               AND ($4::uuid IS NULL OR id = $4::uuid)
             """,
             uuid.UUID(tenant_id),
             status,
-            name,
-            kb_id,
         )
         if cursor:
             rows = await conn.fetch(
@@ -187,8 +174,6 @@ async def list_kbs(
                   FROM knowledge_bases
                  WHERE id > $1 AND tenant_id = $2 AND status <> 'deleted'
                    AND ($3 = '' OR status = $3)
-                   AND ($5 = '' OR strpos(lower(name), lower($5)) > 0)
-                   AND ($6::uuid IS NULL OR id = $6::uuid)
                  ORDER BY id ASC
                  LIMIT $4
                 """,
@@ -196,8 +181,6 @@ async def list_kbs(
                 uuid.UUID(tenant_id),
                 status,
                 limit,
-                name,
-                kb_id,
             )
         else:
             rows = await conn.fetch(
@@ -214,16 +197,12 @@ async def list_kbs(
                   FROM knowledge_bases
                  WHERE tenant_id = $1 AND status <> 'deleted'
                    AND ($2 = '' OR status = $2)
-                   AND ($4 = '' OR strpos(lower(name), lower($4)) > 0)
-                   AND ($5::uuid IS NULL OR id = $5::uuid)
                  ORDER BY id ASC
                  LIMIT $3
                 """,
                 uuid.UUID(tenant_id),
                 status,
                 limit,
-                name,
-                kb_id,
             )
     return [dict(r) for r in rows], total
 

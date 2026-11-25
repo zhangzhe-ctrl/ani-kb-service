@@ -489,20 +489,3 @@ def test_public_endpoint_falls_back_to_internal_when_empty():
         endpoint="localhost:9000", public_endpoint="", bucket=BUCKET
     )
     assert store._public_endpoint == "localhost:9000"
-
-
-def test_secure_from_endpoint_scheme_wins():
-    """endpoint 自带 scheme 时优先于 RUSTFS_SECURE 默认值。
-
-    对外视角统一 http NodePort 直传形态（对齐 storage
-    ``objects:upload-url``）：``RUSTFS_PUBLIC_ENDPOINT=http://NodeIP:NodePort``
-    即使 RUSTFS_SECURE=true 也签出 ``http://``；裸 host:port 回退默认值。
-    """
-    secure_from = RustfsObjectStore._secure_from_endpoint
-    # scheme 明确 → scheme 决定，无视 default
-    assert secure_from("http://10.10.1.66:30900", True) is False
-    assert secure_from("https://10.10.1.66:30900", False) is True
-    assert secure_from("HTTP://10.10.1.66:30900", True) is False
-    # 裸 host:port → 回退 default（RUSTFS_SECURE，默认 False → http）
-    assert secure_from("10.10.1.66:30900", False) is False
-    assert secure_from("10.10.1.66:30900", True) is True
