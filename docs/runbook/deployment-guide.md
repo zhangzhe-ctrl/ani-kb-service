@@ -114,7 +114,10 @@ SSL_CERT_FILE: /etc/ani-ca/ca.crt
    给 190s 预算、query/stream SSE 用 `context.WithCancel`（镜像 kb-timeout-20261124+）。
 3. **RUSTFS_PUBLIC_ENDPOINT 必配（浏览器直传）**：预签名 URL 的 host 来自
    `RUSTFS_ENDPOINT`（集群内 DNS，浏览器不可达）。必须给 kb-service 配
-   `RUSTFS_PUBLIC_ENDPOINT=<NodePort host:port>`，并给对象存储 svc 加对应 NodePort
+   `RUSTFS_PUBLIC_ENDPOINT=http://<NodeIP>:<NodePort>`（**带 `http://` scheme 的完整地址，
+   勿用 https**——endpoint 自带 scheme 优先于 `RUSTFS_SECURE`，签出的上传/取用 URL
+   与之同 scheme，对齐 storage `objects:upload-url` 的 http NodePort 直传形态），
+   并给对象存储 svc 加对应 NodePort
    （注意：旧集群 10.10.1.66 的 RustFS svc `ani-rustfs-svc.ani-platform.svc.cluster.local`
    仅 ClusterIP `10.96.221.78`——S3 :9000 / console :9001，**无 NodePort**，
    需要浏览器直传时必须另行暴露对外端点）。

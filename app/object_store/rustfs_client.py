@@ -148,6 +148,20 @@ class RustfsObjectStore:
         """预签名 URL 默认有效期（秒），随签发结果一并回传给调用方。"""
         return self._presign_ttl
 
+    @staticmethod
+    def _secure_from_endpoint(endpoint: str, default: bool) -> bool:
+        """endpoint 自带 scheme 时优先（http → False / https → True）。
+
+        presign URL 的 scheme 完全由此决定：对外视角配
+        ``RUSTFS_PUBLIC_ENDPOINT=http://<NodeIP>:<NodePort>`` 时签出的
+        一定是 ``http://`` 直传地址（对齐 storage ``objects:upload-url``
+        的 NodePort http 形态），不受 ``RUSTFS_SECURE`` 干扰；裸
+        ``host:port`` 回退 ``RUSTFS_SECURE``（默认 False → http）。
+        """
+        if "://" in endpoint:
+            return urlsplit(endpoint).scheme.lower() == "https"
+        return default
+
     def _build_client(self, endpoint: str) -> Any:
         from minio import Minio
 
@@ -155,7 +169,7 @@ class RustfsObjectStore:
             normalize_rustfs_endpoint(endpoint),
             access_key=self._access_key or None,
             secret_key=self._secret_key or None,
-            secure=self._secure,
+            secure=self._secure_from_endpoint(endpoint, self._secure),
             region=self._region,
         )
 
@@ -186,6 +200,11 @@ class RustfsObjectStore:
         PUT 单一动词（minio presigned_put_object 固定 PUT，无 GET/List
         泄露面）。expires 上限 7 天（SDK 校验），kb 默认 900s
         （RUSTFS_PRESIGN_TTL_SECONDS，Core Go 先例 15 分钟）。
+
+        签出 URL 的 scheme 由 public endpoint 自带 scheme 决定
+        （``http://NodeIP:NodePort`` → http，scheme 优先于
+        RUSTFS_SECURE），对齐 storage ``objects:upload-url`` 的
+        http NodePort 直传形态。
 
         region 已在构造器固定，SDK 退化为纯本地 SigV4 字符串拼接
         （无 GetBucketLocation 网络请求），故直接调用（不经 to_thread）：
