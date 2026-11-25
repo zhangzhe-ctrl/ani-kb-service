@@ -249,7 +249,7 @@ def _kb_service_env():
         "NATS_PARSE_SUBJECT": f"ani.tasks.kb.parse.e2e044.{E2E_TAG}",
         "RAG_ENGINE_GRPC_ADDR": "localhost:50052",
         "GRPC_PORT": "50053",
-        "REDIS_URL": REDIS_URL,
+        "VALKEY_URL": REDIS_URL,
         # Parse pipeline is OUT OF SCOPE for this run (new endpoints don't
         # depend on it; embedding endpoint is known-down anyway).
         "KB_PARSE_CONSUMER_ENABLED": "false",

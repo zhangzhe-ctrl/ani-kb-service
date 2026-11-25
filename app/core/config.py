@@ -5,7 +5,8 @@ decoupled from the monorepo shared root `.env`. The kb-service loads its
 own `.env` (repository root of this service, see `.env.example`), so the
 service no longer reads the shared repo-root file. Environment names are
 case-insensitive (pydantic-settings): these fields map to DATABASE_URL /
-NATS_URL / REDIS_URL, or to the kb-dedicated
+NATS_URL / VALKEY_URL (legacy REDIS_URL still readable via AliasChoices
+fallback), or to the kb-dedicated
 KB_EMBEDDING_MODEL / KB_EMBEDDING_DIM (falling back to the legacy shared
 EMBEDDING_MODEL / EMBEDDING_DIM). Extra env vars are ignored
 (``extra="ignore"``), so a shared environment remains safe.
@@ -48,24 +49,50 @@ class Settings(BaseSettings):
     # 不传 timeout pymilvus 会无限等待（Milvus/etcd 挂起时拖死 Query/parse）。
     milvus_timeout: float = 10.0
 
-    # KB-SPLIT-P1I (issue-058, ADR 0001 §D1): kb 自有 MinIO bucket 预签名
+    # KB-SPLIT-P1I (issue-058, ADR 0001 §D1): kb 自有 RustFS bucket 预签名
     # 直传。kb 不再经 Core objects 中转，正本 key `{kb_id}/{doc_id}`。
-    # MINIO_* 键沿用共享 .env 语义（Core Go 同语义键为 OBJECT_STORE_*
-    # 前缀）。access/secret 归 KB-SPLIT-P3A（#061）：由 K8s Secret 注入
+    # RUSTFS_* 键为新平台命名（RustFS 为 S3 兼容存储，客户端仍用 minio
+    # SDK）；旧键 MINIO_* 经 AliasChoices 回退兼容，现有部署不破坏。
+    # access/secret 归 KB-SPLIT-P3A（#061）：由 K8s Secret 注入
     # （见 .env.example 占位符），提交物中不落真实凭据。
-    minio_endpoint: str = "localhost:9000"          # 内网/ClusterIP 视角（stat）
-    minio_public_endpoint: str = ""                # NodePort 对外视角（presign）；空 = fallback 内网
-    minio_access_key: str = ""
-    minio_secret_key: str = ""
-    # minio_secure 的 MINIO_USE_SSL 为共享键，MINIO_SECURE 是 e2e 测试
+    rustfs_endpoint: str = Field(
+        default="localhost:9000",                    # 内网/ClusterIP 视角（stat）
+        validation_alias=AliasChoices("RUSTFS_ENDPOINT", "MINIO_ENDPOINT"),
+    )
+    rustfs_public_endpoint: str = Field(             # NodePort 对外视角（presign）；空 = fallback 内网
+        default="",
+        validation_alias=AliasChoices("RUSTFS_PUBLIC_ENDPOINT", "MINIO_PUBLIC_ENDPOINT"),
+    )
+    rustfs_access_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("RUSTFS_ACCESS_KEY", "MINIO_ACCESS_KEY"),
+    )
+    rustfs_secret_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("RUSTFS_SECRET_KEY", "MINIO_SECRET_KEY"),
+    )
+    # rustfs_secure 的 MINIO_USE_SSL 为共享键，MINIO_SECURE 是 e2e 测试
     # 既有键——AliasChoices 两者都认（Core Go 同语义先例 OBJECT_STORE_USE_SSL）。
-    minio_secure: bool = Field(default=False, validation_alias=AliasChoices("MINIO_SECURE", "MINIO_USE_SSL"))
-    # kb 自有 bucket（e2e compose 先例名）；region 固定使 presign 纯本地
-    # 计算（Core Go defaultMinIORegion 先例）；presign TTL 默认 15 分钟
-    # （Core Go 先例，SDK 上限 7 天）。
-    minio_bucket: str = "ani-kb-docs"
-    minio_region: str = "us-east-1"
-    minio_presign_ttl_seconds: int = 900
+    rustfs_secure: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("RUSTFS_SECURE", "MINIO_SECURE", "MINIO_USE_SSL"),
+    )
+    # kb 自有 bucket（e2e compose 先例名；bucket 名不变，仅键名对齐
+    # RustFS）；region 固定使 presign 纯本地计算（Core Go
+    # defaultMinIORegion 先例）；presign TTL 默认 15 分钟（Core Go 先例，
+    # SDK 上限 7 天）。
+    rustfs_bucket: str = Field(
+        default="ani-kb-docs",
+        validation_alias=AliasChoices("RUSTFS_BUCKET", "MINIO_BUCKET"),
+    )
+    rustfs_region: str = Field(
+        default="us-east-1",
+        validation_alias=AliasChoices("RUSTFS_REGION", "MINIO_REGION"),
+    )
+    rustfs_presign_ttl_seconds: int = Field(
+        default=900,
+        validation_alias=AliasChoices("RUSTFS_PRESIGN_TTL_SECONDS", "MINIO_PRESIGN_TTL_SECONDS"),
+    )
 
     # inference-service gRPC (internal control API). Used to resolve a
     # published served_model_name to its cluster runtime endpoint via
@@ -93,19 +120,44 @@ class Settings(BaseSettings):
     # must not interleave with per-document parse traffic.
     nats_rebuild_subject: str = "ani.tasks.kb.rebuild.v1"
 
+    # JetStream durable names (env NATS_PARSE_DURABLE / NATS_REBUILD_DURABLE).
+    #
+    # A JetStream durable is identified by (stream, durable_name). NATS is
+    # shared platform infrastructure (nats.ani-platform), so two kb-service
+    # deployments — each with its OWN database (e.g. kb_lab vs kb_p4test) —
+    # that keep the default names bound the SAME durable and therefore form a
+    # single consume group: whichever instance wins a delivery handles it
+    # against its own DB. When the document is not in that DB the handler
+    # logs "not found in kb_documents, skipping" and acks, which permanently
+    # drops the message for the deployment that actually owns it (its
+    # document stays parse_status=pending forever, with no error).
+    #
+    # Deployments that share a NATS cluster MUST override these (and the
+    # subjects above) per environment. The names defaults preserve the
+    # single-deployment behavior.
+    nats_parse_durable: str = "kb-parse-consumer"
+    nats_rebuild_durable: str = "kb-rebuild-consumer"
+
     # P1 #24: kb-service rebuild consumer flag (default OFF). When False
     # the consumer does not start; rebuild outbox events stay queued until
     # the flag is enabled (at-least-once via the outbox, no loss).
     kb_rebuild_consumer_enabled: bool = False
 
-    # Redis (session cache) — maps to env REDIS_URL
-    redis_url: str = "redis://localhost:6379/0"
+    # Valkey (session cache) — maps to env VALKEY_URL. AliasChoices keeps
+    # the legacy REDIS_URL readable (same AliasChoices precedent as
+    # embedding_model below), so existing deployments keep working. The
+    # default keeps the ``redis://`` scheme: valkey-py speaks the same
+    # wire protocol and accepts redis:// URLs.
+    valkey_url: str = Field(
+        default="redis://localhost:6379/0",
+        validation_alias=AliasChoices("VALKEY_URL", "REDIS_URL"),
+    )
 
     # Embedding model — KB-SPLIT-P3A (issue-061, ADR 0001 §一-1.4 /
     # §五-阶段3): renamed to kb-dedicated keys KB_EMBEDDING_MODEL /
     # KB_EMBEDDING_DIM and declares the source explicitly (kb's own .env).
     # AliasChoices keeps the legacy shared EMBEDDING_MODEL / EMBEDDING_DIM
-    # readable (same AliasChoices precedent as minio_secure below), so an
+    # readable (same AliasChoices precedent as rustfs_secure below), so an
     # existing shared environment still works while kb migrates to its own
     # keys.
     #

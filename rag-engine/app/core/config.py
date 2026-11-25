@@ -9,8 +9,9 @@ R4-b (fail-fast): there is NO server-side inference fallback. Every Embed /
 Generate / GenerateStream call must carry the KB owner's per-request
 ``runtime_endpoint``; a missing endpoint is rejected with
 ``INVALID_ARGUMENT`` at the gRPC boundary. The interim embedding machine
-``http://10.10.20.197:8006/v1`` is decommissioned, so ``embedding_api_base``
-defaults to an empty string and is never used as a fallback (ADR 盘点 #5).
+(the former ``embedding_api_base`` default) is decommissioned, so
+``embedding_api_base`` defaults to an empty string and is never used as a
+fallback (ADR 盘点 #5).
 """
 from pathlib import Path
 
@@ -65,8 +66,8 @@ class Settings(BaseSettings):
     # DEPRECATED / unused (R4-b): the embedding endpoint always comes from
     # ``EmbedRequest.runtime_endpoint``; an empty value is rejected with
     # INVALID_ARGUMENT instead of falling back to a server-side base. The
-    # decommissioned interim machine ``10.10.20.197:8006`` was the old
-    # default and is cleared (ADR 盘点 #5). Kept only so an existing
+    # decommissioned interim machine was the old default and is cleared
+    # (ADR 盘点 #5). Kept only so an existing
     # deployment env carrying the key does not look like a live knob.
     embedding_api_base: str = ""
 

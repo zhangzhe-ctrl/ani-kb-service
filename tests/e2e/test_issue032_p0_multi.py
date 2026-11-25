@@ -28,8 +28,10 @@ from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
+KB_ROOT = Path(__file__).resolve().parents[2]  # ani-kb-service 仓库根
 KB_SVC = REPO / "services" / "kb-service"
-RAG_ENGINE = REPO / "ai" / "rag-engine"
+# RAG-SPLIT-P2A（#005）：rag-engine 已迁入本仓 `rag-engine/`，仓根相对。
+RAG_ENGINE = KB_ROOT / "rag-engine"
 GATEWAY_EXE = REPO / "bin" / "ani-gateway.exe"
 E2E_LOG = KB_SVC / "tests" / "e2e" / "e2e_p0_multi_result.log"
 
@@ -257,7 +259,13 @@ def start_rag_engine():
     env = os.environ.copy()
     env.update({
         "MILVUS_ADDR": MILVUS_ADDR, "DATABASE_URL": PG_URL, "NATS_URL": NATS_URL,
-        "EMBEDDING_MODEL": "Qwen3-Embedding-0.6B", "EMBEDDING_API_BASE": "http://10.10.20.197:8006/v1",
+        # The interim embedding machine is decommissioned; default to the
+        # OpenAI-compatible SiliconFlow endpoint (override via env).
+        "EMBEDDING_MODEL": "BAAI/bge-m3",
+        "EMBEDDING_API_BASE": os.environ.get(
+            "E2E_EMBEDDING_API_BASE", "https://api.siliconflow.cn/v1"
+        ),
+        "EMBEDDING_API_KEY": os.environ.get("E2E_EMBEDDING_API_KEY", ""),
         "MINIO_ENDPOINT": MINIO_ENDPOINT, "MINIO_ACCESS_KEY": MINIO_AK, "MINIO_SECRET_KEY": MINIO_SK,
         "MINIO_SECURE": "false", "MINIO_BUCKET": "ani-kb-docs",
         "VLLM_MODEL": VLLM_MODEL, "VLLM_API_BASE": VLLM_API_BASE, "VLLM_API_KEY": VLLM_API_KEY,
@@ -621,7 +629,7 @@ def main():
     log("")
     log("Server components (NodePorts on 10.10.1.66):")
     log(f"  PG:{SRV}:30945  Milvus:{SRV}:31930  MinIO:{SRV}:30900  NATS:{SRV}:31062  Redis:{SRV}:30453")
-    log(f"  Embedding: 10.10.20.197:8006  LLM: {VLLM_API_BASE}")
+    log(f"  Embedding: SiliconFlow OpenAI-compatible endpoint (BAAI/bge-m3)  LLM: {VLLM_API_BASE}")
     log("")
     log("P0 RPCs tested:")
     log("  1. CreateKB  2. GetKB  3. ListKBs  4. GetDocumentUploadURL+Upload+Complete (x4)")

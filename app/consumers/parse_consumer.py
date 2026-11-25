@@ -58,6 +58,10 @@ from typing import Any, Protocol, runtime_checkable
 import asyncpg
 
 from app.consumers import jetstream
+from app.consumers.runtime_endpoint import (
+    RuntimeEndpointResolutionError,
+    resolve_runtime_endpoint,
+)
 from app.observability import metrics
 from app.observability.correlation import corr
 from app.repositories import operation as operation_repo
@@ -112,6 +116,7 @@ class _ParseOrchestrator(Protocol):
         generate_model: str = "",
         embed_runtime_endpoint: str = "",
         generate_runtime_endpoint: str = "",
+        run_id: str = "",
     ) -> None: ...
 
 
@@ -145,16 +150,25 @@ class ParseConsumer:
         subject: str,
         max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         inference_service_client: Any | None = None,
+        durable: str = PARSE_DURABLE,
     ) -> None:
         self._nats = nats_client
         self._pool = db_pool
         self._orchestrator = orchestrator
         self._subject = subject
+        # Durable name must be per-deployment when several kb-service
+        # instances share one NATS cluster: a shared durable makes them a
+        # single consume group, so an instance can win a message whose
+        # document lives in another instance's database and ack it away
+        # (see config.nats_parse_durable).
+        self._durable = durable
         self._max_concurrency = max_concurrency
         # Resolves (tenant_id, served_model_name) → runtime_endpoint so the
         # parse pipeline can direct-connect to the tenant's inference service.
-        # Optional: when None, endpoints stay empty and rag-engine falls back
-        # to its configured default base URL.
+        # Optional: when None (local/unit setups) endpoints stay empty, which
+        # keeps the pre-resolver behavior. When configured, a resolution
+        # failure fails the parse run instead of calling rag-engine with an
+        # empty endpoint (issue-004 rejects that with INVALID_ARGUMENT).
         self._inference_service_client = inference_service_client
         self._subscription = None
         self._semaphore: asyncio.Semaphore | None = None
@@ -166,25 +180,17 @@ class ParseConsumer:
     ) -> tuple[str, str]:
         """Resolve (runtime endpoint, canonical served_model_name) for ``model``.
 
-        Returns ("", "") when no client is configured or resolution fails; the
-        rag-engine then falls back to its default base URL and the caller keeps
-        the original model name.
+        Returns ("", "") when no client is configured or ``model`` is empty.
+        Raises ``RuntimeEndpointResolutionError`` when the client is
+        configured but cannot resolve the model — callers must fail the run
+        rather than pass an empty endpoint to rag-engine (ADR §二-R4-b).
         """
-        model = (model or "").strip()
-        if not model or self._inference_service_client is None:
-            return "", ""
-        try:
-            resolved = await self._inference_service_client.resolve_endpoint(
-                tenant_id=tenant_id, served_model_name=model,
-            )
-            return resolved.base_url, resolved.served_model_name or model
-        except Exception as exc:  # noqa: BLE001 — degrade to rag-engine default
-            logger.warning(
-                "parse_consumer: failed to resolve runtime endpoint for model "
-                "%r (tenant %s), falling back to rag-engine default: %s",
-                model, tenant_id, exc,
-            )
-            return "", ""
+        return await resolve_runtime_endpoint(
+            self._inference_service_client,
+            tenant_id=tenant_id,
+            model=model,
+            component="parse_consumer",
+        )
 
     async def start(self) -> None:
         """Subscribe to the v2 subject and begin consuming."""
@@ -195,7 +201,7 @@ class ParseConsumer:
         self._subscription = await jetstream.subscribe_durable(
             js,
             subject=self._subject,
-            durable=PARSE_DURABLE,
+            durable=self._durable,
             cb=self._on_msg,
             ack_wait=PARSE_ACK_WAIT,
             max_deliver=PARSE_MAX_DELIVER,
@@ -203,7 +209,7 @@ class ParseConsumer:
         )
         logger.info(
             "parse_consumer: subscribed to %s (durable=%s)",
-            self._subject, PARSE_DURABLE,
+            self._subject, self._durable,
         )
 
     async def stop(self, timeout: float = 5.0) -> None:
@@ -438,16 +444,41 @@ class ParseConsumer:
         # uses embedding_model, summary generation uses the KB's chat model.
         # The canonical served_model_name replaces the config name for the
         # OpenAI request body.
-        embed_runtime_endpoint, resolved_embed_model = (
-            await self._resolve_runtime_endpoint(
-                tenant_id=tenant_id, model=embedding_model,
+        #
+        # Embedding is on the required path: a resolver failure fails this
+        # document/task instead of calling rag-engine with an empty endpoint
+        # (ADR §二-R4-b — #004 rejects empty endpoints with INVALID_ARGUMENT).
+        # Chat is best-effort (summary only), so its failure merely skips the
+        # summary by leaving the endpoint empty.
+        try:
+            embed_runtime_endpoint, resolved_embed_model = (
+                await self._resolve_runtime_endpoint(
+                    tenant_id=tenant_id, model=embedding_model,
+                )
             )
-        )
-        generate_runtime_endpoint, resolved_generate_model = (
-            await self._resolve_runtime_endpoint(
-                tenant_id=tenant_id, model=generate_model,
+        except RuntimeEndpointResolutionError as exc:
+            logger.error(
+                "parse_consumer: failing parse for doc %s: %s %s",
+                doc_id, exc, corr_ctx,
             )
-        )
+            await self._fail_document_and_task(
+                tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
+                task_id=task_id, error_message=str(exc),
+            )
+            return
+
+        try:
+            generate_runtime_endpoint, resolved_generate_model = (
+                await self._resolve_runtime_endpoint(
+                    tenant_id=tenant_id, model=generate_model,
+                )
+            )
+        except RuntimeEndpointResolutionError as exc:
+            logger.warning(
+                "parse_consumer: skipping document summary for doc %s: %s %s",
+                doc_id, exc, corr_ctx,
+            )
+            generate_runtime_endpoint, resolved_generate_model = "", ""
 
         # Idempotency: ParseOrchestrator.process_document checks
         # parse_status == 'ready' and skips already-ingested documents.
@@ -526,6 +557,70 @@ class ParseConsumer:
             logger.exception(
                 "parse_consumer: failed to close task %s for doc %s: %s %s",
                 task_id, doc_id, exc, corr_ctx,
+            )
+
+    async def _fail_document_and_task(
+        self,
+        *,
+        tenant_id: str,
+        kb_id: str,
+        doc_id: str,
+        task_id: str,
+        error_message: str,
+    ) -> None:
+        """Mark the document failed and close its task with that message.
+
+        Used when the run cannot start at all (runtime endpoint resolution
+        failed): the document gets a terminal ``failed`` state carrying a
+        locatable error message, so the operation history explains why no
+        rag-engine call happened.
+
+        Never downgrades an already-``ready`` document: the ready-skip lives
+        in the orchestrator, but resolution happens before that call, so a
+        redelivered message for an ingested document hitting a transient
+        resolver outage would otherwise overwrite its terminal state (and
+        error_message) with ``failed``.
+        """
+        corr_ctx = corr(kb_id=kb_id, doc_id=doc_id, run_id=task_id)
+        try:
+            # One connection, one read: the pre-read row is the authority for
+            # both the ready guard and the audit overlay below, so it also
+            # replaces the post-update re-read.
+            async with self._pool.acquire() as conn:
+                doc_row = await doc_repo.get_document(
+                    conn, tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
+                )
+                if not doc_row:
+                    return
+                if doc_row.get("parse_status") == "ready":
+                    logger.warning(
+                        "parse_consumer: doc %s is already ready, not "
+                        "downgrading it to failed on endpoint resolution "
+                        "failure (transient) %s", doc_id, corr_ctx,
+                    )
+                    return
+                trimmed = _truncate_audit_text(error_message)
+                await doc_repo.update_parse_status(
+                    conn,
+                    tenant_id=tenant_id,
+                    doc_id=doc_id,
+                    parse_status="failed",
+                    error_message=trimmed,
+                )
+                if not task_id:
+                    return
+                # Overlay the row we just wrote instead of re-reading it.
+                await self._close_task_and_audit(
+                    conn, tenant_id=tenant_id, kb_id=kb_id,
+                    task_id=task_id,
+                    doc_row={**doc_row, "parse_status": "failed",
+                             "error_message": trimmed},
+                    failed=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "parse_consumer: failed to mark doc %s failed / close task "
+                "%s: %s %s", doc_id, task_id, exc, corr_ctx,
             )
 
     async def _close_task_and_audit(
@@ -624,6 +719,7 @@ def build_parse_consumer(
     subject: str,
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
     inference_service_client: Any | None = None,
+    durable: str = PARSE_DURABLE,
 ) -> ParseConsumer:
     """Factory for constructing a ParseConsumer (called from main.py).
 
@@ -637,4 +733,5 @@ def build_parse_consumer(
         subject=subject,
         max_concurrency=max_concurrency,
         inference_service_client=inference_service_client,
+        durable=durable,
     )

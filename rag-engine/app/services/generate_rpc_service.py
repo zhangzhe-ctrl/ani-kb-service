@@ -13,7 +13,7 @@ dependency). Reproduces the LlamaIndex ``ContextChatEngine`` +
    ``[SYSTEM: DEFAULT_CONTEXT_TEMPLATE.format(context_str=segment_1),
    *chat_history, USER: question]``.
    ``chat_history`` includes the current-turn user message (reproduces the
-   legacy behavior where kb-service appends user to Redis before calling
+   legacy behavior where kb-service appends user to Valkey before calling
    rag-engine). ``question`` is appended as the final USER message
    (reproduces the ``{query_str}`` template — the current-turn user appears
    twice).

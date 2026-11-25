@@ -19,16 +19,16 @@
 | 组件 | 归属 | 现网地址（示例） | kb 配置项 |
 |---|---|---|---|
 | Milvus（向量库） | kb 自管（D1） | `10.10.1.66:31930`（NodePort，无鉴权） | `MILVUS_ADDR` / `MILVUS_TOKEN` / `MILVUS_TIMEOUT` |
-| MinIO（对象桶） | kb 自管（D1） | `10.10.1.66:30900` | `MINIO_ENDPOINT` / `MINIO_PUBLIC_ENDPOINT` / `MINIO_BUCKET` / `MINIO_PRESIGN_TTL_SECONDS` |
+| RustFS（对象桶，S3 兼容） | kb 自管（D1） | `ani-rustfs-svc.ani-platform.svc.cluster.local:9000`（ClusterIP `10.96.221.78`；S3 :9000 / console :9001，**无 NodePort**） | `RUSTFS_ENDPOINT` / `RUSTFS_PUBLIC_ENDPOINT` / `RUSTFS_BUCKET` / `RUSTFS_PRESIGN_TTL_SECONDS`（旧名 `MINIO_*` 仍兼容） |
 | PostgreSQL | kb 专属实例 | 共享库 NodePort `30945`；kb 专属 `30946` | `DATABASE_URL` |
 | NATS JetStream | 共享（沿用 `ani.tasks.kb.*`） | `31062` | `NATS_URL` |
-| Redis | 共享（会话缓存） | `30453` | `REDIS_URL` |
+| Valkey | 共享（会话缓存，redis 协议兼容） | `30453` | `VALKEY_URL`（旧名 `REDIS_URL` 仍兼容） |
 
 服务器（dev-phys，见 `dev-physical-servers(2).md`）：
 
 | 主机 | 地址 | Tailscale | 备注 |
 |---|---|---|---|
-| ANI1 / dev-phys-01 | `10.10.1.66` | `100.64.128.1` | 承载 Milvus（`ani-s06-vectorstore`）、MinIO |
+| ANI1 / dev-phys-01 | `10.10.1.66` | `100.64.128.1` | 承载 Milvus（`ani-s06-vectorstore`）、RustFS（`ani-rustfs-svc`） |
 | ANI2 / dev-phys-02 | `10.10.1.67` | `100.64.128.2` | 数据盘 3.5T（部署前先明确数据盘规划） |
 | ANI3 / dev-phys-03 | `10.10.1.68` | `100.64.128.3` | 数据盘 3.5T（部署前先明确数据盘规划） |
 
@@ -88,12 +88,12 @@
 - collection 名 `kb_{kb_id}`，随 CreateKB 建立、DeleteKB 删除（best-effort）。
 - 维度由 embedding 模型实测决定（`embedding_dim` 仅探测失败回退值）。
 - 容量增长 = Σ(kb 文档数 × chunk 数 × 向量维度 × 4B) + 索引开销。
-- **Milvus 数据持久化依赖 etcd + 对象存储后端（现网 minio）+ PVC**；扩容前
+- **Milvus 数据持久化依赖 etcd + 对象存储后端（现网 RustFS）+ PVC**；扩容前
   先确认 §1.2 的 etcd 配额余量。
 
 ## 2. bucket 生命周期策略与配额（AC6）
 
-- **物理桶**：`ani-kb-docs`（`config.py` `minio_bucket`）。**kb 进程不自行建桶**，
+- **物理桶**：`ani-kb-docs`（`config.py` `rustfs_bucket`）。**kb 进程不自行建桶**，
   桶由部署侧创建（compose/K8s `mc mb --ignore-existing` 幂等行）。
 - **key 规则（正本）**：
   - 文档正本：`{kb_id}/{doc_id}`；
@@ -107,13 +107,14 @@
 - **删除语义**：`_delete_document` 删正本 key + 图片前缀；`_delete_kb` 按
   `{kb_id}/` 全前缀清理，衔接 #053 `delete_kb_cascade` 的 CASCADE 语义。
   删除为 **best-effort**：对象存储故障只 warning 不阻断 DB 侧删除。
-- **配额**：在 MinIO 侧对 `ani-kb-docs` 设置桶配额（容量上限）与告警；
+- **配额**：在 RustFS 侧对 `ani-kb-docs` 设置桶配额（容量上限）与告警；
   配额值随数据盘规划（`dev-physical-servers(2).md`）确定，避免占满共享数据盘。
 - **镜像/插件类对象**（Harbor 等）不属 kb bucket，另计。
 
 ## 3. 预签名 URL 时效配置项化（AC6）
 
-- **配置项**：`MINIO_PRESIGN_TTL_SECONDS`（`config.py` `minio_presign_ttl_seconds`），
+- **配置项**：`RUSTFS_PRESIGN_TTL_SECONDS`（`config.py` `rustfs_presign_ttl_seconds`，旧名
+  `MINIO_PRESIGN_TTL_SECONDS` 仍兼容），
   默认 **900 秒（15 分钟）**，先例同 Core Go，SDK 上限 7 天。
 - **签发范围**：
   - presign PUT（上传直传）：仅授 `PUT` 单操作，TTL = 配置值；
@@ -121,20 +122,21 @@
     `{url, expires_seconds}`。
 - **非正值拒绝**：本地拒绝非正 TTL（`presigned_put_object`），避免签发
   无时效或已过期 URL。
-- **双视角 URL**：presign 走 `MINIO_PUBLIC_ENDPOINT`（NodePort 对外，
-  如 `10.10.1.66:30900`）；stat/HeadObject 走 `MINIO_ENDPOINT`（ClusterIP 对内）。
-  `MINIO_PUBLIC_ENDPOINT` 为空串时 fallback 内网视角（单节点/dev）。
+- **双视角 URL**：presign 走 `RUSTFS_PUBLIC_ENDPOINT`（NodePort 对外，
+  如 `10.10.1.66:30900`；现网 RustFS svc 暂无 NodePort，见 §0）；stat/HeadObject 走
+  `RUSTFS_ENDPOINT`（ClusterIP 对内）。
+  `RUSTFS_PUBLIC_ENDPOINT` 为空串时 fallback 内网视角（单节点/dev）。
 - **时效与越权测试面**：过期 URL 拒绝、key 越权（bucket/key 前缀双闸）在
   阶段 4 隔离验证的 D1 专项中验收（ADR §五-阶段4）。
 
 ## 4. 与运行合同的关系（AC1/AC4）
 
-- 本手册涉及的 Milvus / MinIO **均不进入 `/readyz` 门控**；其健康作为
-  `/readyz` 的 `dependencies` 上报项（NATS / rag-engine / Milvus / MinIO）。
+- 本手册涉及的 Milvus / RustFS **均不进入 `/readyz` 门控**；其健康作为
+  `/readyz` 的 `dependencies` 上报项（NATS / rag-engine / Milvus / RustFS）。
   门控集合恒为 db pool + outbox dispatcher + gRPC server（ADR §五-阶段3）。
 - 存储组件不可用时的语义：
   - Milvus 不可用 → 检索/写入快速失败（可重试错误）；
-  - MinIO 不可用 → presign/complete 返回可重试错误；删除 best-effort；
+  - RustFS 不可用 → presign/complete 返回可重试错误；删除 best-effort；
   - 均**不阻断进程存活**，降级事件计入 `kb_degradation_total`（见可观测性）。
 - 存储相关领域指标（outbox 积压、run 时长、presign 成功率等）见
   `docs/specs/observability.md`。

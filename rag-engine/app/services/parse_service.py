@@ -70,7 +70,7 @@ _CAPTION_RE = re.compile(r"^(?:图|Figure|Fig\.?)\s*\d*[：:.\s]+(?P<cap>.+)$", 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
 
 # Markdown image reference using ``image://{object_id}`` syntax — the parser
-# downloads the image from Core API by object_id, uploads it to MinIO, and
+# downloads the image from Core API by object_id, uploads it to RustFS, and
 # replaces the link with ``[图片: alt](oss_url)``.
 _MD_IMAGE_REF_RE = re.compile(r"!\[([^\]]*)\]\(image://([a-f0-9\-]+)\)")
 
@@ -371,7 +371,7 @@ class ParseService:
         """Initialize the parse service.
 
         Args:
-            uploader: Optional MinIO image uploader for storing extracted
+            uploader: Optional RustFS image uploader for storing extracted
                 images. Used by PDF/Office/MD image extraction paths.
             image_downloader: Optional sync callable that downloads an image
                 by Core API object_id and returns raw bytes. Used to resolve
@@ -389,7 +389,7 @@ class ParseService:
 
         Args:
             file_path: Local path to the document.
-            object_prefix: MinIO key prefix for image uploads
+            object_prefix: RustFS key prefix for image uploads
                 (``{tenant_id}/{kb_id}/{doc_id}``).
 
         Returns:
@@ -418,7 +418,7 @@ class ParseService:
             markdown = "\n\n".join(d.text for d in docs)
 
         # For md files with image:// references, download images from Core API,
-        # upload to MinIO, and replace the references in the text with OSS links.
+        # upload to RustFS, and replace the references in the text with OSS links.
         # This runs BEFORE _emit_text_table_nodes so the text nodes contain
         # [图片: alt](oss_url) instead of ![alt](image://...).
         if ext == ".md" and self._image_downloader and self._uploader and object_prefix:
@@ -428,7 +428,7 @@ class ParseService:
 
         nodes = _emit_text_table_nodes(markdown)
 
-        # Extract embedded images from Word/Excel/PPT and upload to MinIO.
+        # Extract embedded images from Word/Excel/PPT and upload to RustFS.
         if ext in (".docx", ".xlsx", ".pptx") and self._uploader and object_prefix:
             image_nodes = _extract_office_images(
                 file_path, ext, self._uploader, object_prefix
@@ -520,7 +520,7 @@ def _replace_md_image_refs(
 
     For each ``![alt](image://{object_id})`` reference:
     1. Download image bytes from Core API via ``image_downloader(object_id)``
-    2. Upload to MinIO via ``uploader``
+    2. Upload to RustFS via ``uploader``
     3. Replace the reference in the markdown text with ``[图片: alt](oss_url)``
 
     Best-effort: failures to download/upload individual images are logged
@@ -554,7 +554,7 @@ def _extract_office_images(
     uploader: ImageUploader,
     object_prefix: str,
 ) -> list[ParsedNode]:
-    """Extract embedded images from Word/Excel/PPT and upload to MinIO.
+    """Extract embedded images from Word/Excel/PPT and upload to RustFS.
 
     Returns image placeholder nodes (``[图片: caption](OSS_URL)``).
     """
@@ -722,7 +722,7 @@ def _parse_pdf_lightweight(
     """Parse a text-based PDF with PyMuPDF — no model download needed.
 
     Extracts text per page (with font-size-based heading detection) and
-    embedded images. Images are uploaded to MinIO (when an uploader is
+    embedded images. Images are uploaded to RustFS (when an uploader is
     provided) and emitted as ``[图片: caption](OSS_URL)`` placeholder nodes.
     Scanned-page OCR is deferred to a later phase.
     """
@@ -740,7 +740,7 @@ def _parse_pdf_lightweight(
             if text:
                 nodes.extend(_emit_text_table_nodes(text, page_number))
 
-            # 2. Extract embedded images and upload to MinIO.
+            # 2. Extract embedded images and upload to RustFS.
             if uploader and object_prefix:
                 for img_info in page.get_images(full=True):
                     xref = img_info[0]

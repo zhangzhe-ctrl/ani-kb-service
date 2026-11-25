@@ -206,7 +206,7 @@ class _QueryRagEngine:
 
 
 class _FakeObjectStore:
-    """Fake kb-owned MinioObjectStore — only the methods the D1 parse path
+    """Fake kb-owned RustfsObjectStore — only the methods the D1 parse path
     uses (presigned GET for the original + put_object for image products).
     Core objects/vector stores are never touched."""
 

@@ -6,8 +6,14 @@ name: KB Service CI
 #   - SemVer 发布 tag 沿用 `kb-v*.*.*` 约定（见 docs/specs/semver-tagging.md）
 #   - lint / test / migration 校验 / 镜像构建 / Trivy / Cosign 安全姿态不变
 #
+# RAG-SPLIT-P2A（issue-005，ADR 0001 §二-R1②）：rag-engine 迁入本仓 `rag-engine/`
+# 后仍由自身门禁与发布负责（独立 workflow 见 RAG-SPLIT 阶段 3 / #007）。本条负向
+# 过滤保证 **rag-only 变更不触发 kb 门禁**；`**` 保留其余全部路径（含
+# requirements.txt / Dockerfile / Makefile / pytest.ini 等门禁配置本身），
+# 避免用白名单漏掉门禁输入。
+#
 # 触发：
-#   - push / pull_request：全分支门禁
+#   - push / pull_request：全分支门禁（排除 rag-engine/）
 #   - push tag `kb-v*.*.*`：SemVer 发布（构建并推送镜像）
 #   - workflow_dispatch：手动指定 tag
 on:
@@ -16,12 +22,14 @@ on:
       - "**"
     paths:
       - "**"
+      - "!rag-engine/**"
       - ".github/workflows/kb-service-ci.yml"
     tags:
       - "kb-v*.*.*"
   pull_request:
     paths:
       - "**"
+      - "!rag-engine/**"
       - ".github/workflows/kb-service-ci.yml"
   workflow_dispatch:
     inputs:

@@ -1,20 +1,21 @@
-"""Redis session cache for the Query RPC (SPEC §6.1 Query, FR-9, US-010).
+"""Valkey session cache for the Query RPC (SPEC §6.1 Query, FR-9, US-010).
 
-SPEC §6.1 Query algorithm — the Redis steps:
+SPEC §6.1 Query algorithm — the cache steps (component now Valkey, same
+RPUSH/EXPIRE/LTRIM semantics):
 
-    4. Redis: RPUSH ani:prod:session:kb:{session_id} <user_msg>;
+    4. Valkey: RPUSH ani:prod:session:kb:{session_id} <user_msg>;
               EXPIRE 24h; LTRIM 0 19
     ...
-    7. Redis: RPUSH <assistant_msg>; LTRIM 20
+    7. Valkey: RPUSH <assistant_msg>; LTRIM 20
 
 Key convention (FR-9):  `ani:prod:session:kb:{session_id}`
 TTL:                    24 hours (86400 seconds)
 Cap:                    LTRIM keeps the most recent 20 entries (indices 0..19)
 
-Redis is a best-effort layer (SPEC §7.3): if it is unavailable, Query degrades
-to DB-only persistence (kb_messages) and still returns a correct answer. All
-cache operations swallow errors and log a warning rather than failing the
-Query RPC.
+Valkey is a best-effort layer (SPEC §7.3): if it is unavailable, Query
+degrades to DB-only persistence (kb_messages) and still returns a correct
+answer. All cache operations swallow errors and log a warning rather than
+failing the Query RPC.
 """
 from __future__ import annotations
 
@@ -44,15 +45,16 @@ def _encode_message(role: str, content: str, **extra: Any) -> str:
 
 
 class SessionCache:
-    """Redis-backed session cache for kb-service Query.
+    """Valkey-backed session cache for kb-service Query.
 
-    Uses redis-py asyncio. All methods are best-effort: they catch RedisError
-    and log a warning, never raising to the caller (SPEC §7.3 degradation).
+    Uses valkey-py asyncio (redis-py wire-compatible fork). All methods are
+    best-effort: they catch client errors and log a warning, never raising
+    to the caller (SPEC §7.3 degradation).
     """
 
-    def __init__(self, *, redis: Any, ttl_seconds: int = SESSION_TTL_SECONDS,
+    def __init__(self, *, valkey: Any, ttl_seconds: int = SESSION_TTL_SECONDS,
                  max_entries: int = SESSION_MAX_ENTRIES) -> None:
-        self._redis = redis
+        self._valkey = valkey
         self._ttl = ttl_seconds
         self._max = max_entries
 
@@ -61,33 +63,33 @@ class SessionCache:
     ) -> None:
         """RPUSH a message, EXPIRE 24h, LTRIM to the most recent N entries.
 
-        Implements SPEC §6.1 steps 4 & 7 in one call. Best-effort: on Redis
+        Implements SPEC §6.1 steps 4 & 7 in one call. Best-effort: on Valkey
         failure, logs and returns (Query continues with DB persistence only).
         """
         try:
             key = _session_key(session_id)
             entry = _encode_message(role, content, **extra)
-            pipe = self._redis.pipeline()
+            pipe = self._valkey.pipeline()
             pipe.rpush(key, entry)
             pipe.expire(key, self._ttl)
             pipe.ltrim(key, -self._max, -1)
             await pipe.execute()
         except Exception as e:  # noqa: BLE001 — best-effort cache
             logger.warning("session cache append failed (degrading to DB-only): %s", e)
-            metrics.inc_degradation(component="session_cache", reason="redis_unavailable")
+            metrics.inc_degradation(component="session_cache", reason="valkey_unavailable")
 
     async def delete_session(self, *, session_id: str) -> None:
         """DEL the cached session list (SPEC §5.1 #18, best-effort).
 
-        Called after the DeleteSession DB transaction commits. On Redis
+        Called after the DeleteSession DB transaction commits. On Valkey
         failure, logs a warning and returns — the DB rows are already gone
         and the cache entry expires naturally via the 24h TTL.
         """
         try:
-            await self._redis.delete(_session_key(session_id))
+            await self._valkey.delete(_session_key(session_id))
         except Exception as e:  # noqa: BLE001 — best-effort cache
             logger.warning("session cache delete failed (TTL will expire): %s", e)
-            metrics.inc_degradation(component="session_cache", reason="redis_unavailable")
+            metrics.inc_degradation(component="session_cache", reason="valkey_unavailable")
 
     async def list_messages(self, *, session_id: str, limit: int = 20) -> list[dict[str, Any]]:
         """Read the cached session messages (most recent first up to `limit`).
@@ -97,10 +99,10 @@ class SessionCache:
         """
         try:
             key = _session_key(session_id)
-            raw = await self._redis.lrange(key, 0, limit - 1)
+            raw = await self._valkey.lrange(key, 0, limit - 1)
         except Exception as e:  # noqa: BLE001 — best-effort cache
             logger.warning("session cache read failed (falling back to DB): %s", e)
-            metrics.inc_degradation(component="session_cache", reason="redis_unavailable")
+            metrics.inc_degradation(component="session_cache", reason="valkey_unavailable")
             return []
         out: list[dict[str, Any]] = []
         for item in raw:
@@ -125,19 +127,19 @@ class SessionCache:
         selected window) so callers can pass it directly as chat history to
         the Generate RPC.
 
-        Best-effort: on Redis failure, returns an empty list so the caller
+        Best-effort: on Valkey failure, returns an empty list so the caller
         can fall back to kb_messages DB history.
         """
         try:
             key = _session_key(session_id)
             # LRANGE with negative start: -limit .. -1 takes the last N
-            # elements. Redis returns them in index order (oldest-first
+            # elements. Valkey returns them in index order (oldest-first
             # within the window), which is the chronological order we want.
             start = -limit
-            raw = await self._redis.lrange(key, start, -1)
+            raw = await self._valkey.lrange(key, start, -1)
         except Exception as e:  # noqa: BLE001 — best-effort cache
             logger.warning("session cache read failed (falling back to DB): %s", e)
-            metrics.inc_degradation(component="session_cache", reason="redis_unavailable")
+            metrics.inc_degradation(component="session_cache", reason="valkey_unavailable")
             return []
         out: list[dict[str, Any]] = []
         for item in raw:

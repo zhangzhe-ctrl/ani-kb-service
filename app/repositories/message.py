@@ -3,7 +3,7 @@
 Covers the Query flow: insert user + assistant messages into kb_messages
 with explicit tenant filtering (#054: parameterized ``tenant_id = $N`` in
 every WHERE clause — RLS is gone). Session history is also read here for
-multi-turn context (Redis cache is a best-effort layer on top).
+multi-turn context (Valkey cache is a best-effort layer on top).
 """
 from __future__ import annotations
 

@@ -25,7 +25,7 @@ Infrastructure (server-deployed, NodePorts on 10.10.1.66):
   - MinIO       :30900
   - NATS        :31062
   - Redis       :30453
-  - Embedding   10.10.20.197:8006
+  - Embedding   SiliconFlow OpenAI-compatible endpoint (override via E2E_EMBEDDING_API_BASE)
   - vLLM        10.10.20.181:3011
 
 Usage:
@@ -49,8 +49,10 @@ from typing import Any
 
 # ── paths ────────────────────────────────────────────────────────────────────
 REPO = Path(__file__).resolve().parents[4]  # repo/
+KB_ROOT = Path(__file__).resolve().parents[2]  # ani-kb-service 仓库根
 KB_SVC = REPO / "services" / "kb-service"
-RAG_ENGINE = REPO / "ai" / "rag-engine"
+# RAG-SPLIT-P2A（#005）：rag-engine 已迁入本仓 `rag-engine/`，仓根相对。
+RAG_ENGINE = KB_ROOT / "rag-engine"
 GATEWAY_EXE = REPO / "bin" / "ani-gateway.exe"
 E2E_LOG = KB_SVC / "tests" / "e2e" / "e2e_issue036_result.log"
 
@@ -68,8 +70,14 @@ REDIS_URL = f"redis://:ani_dev_password@{SRV}:30453/0"
 VLLM_MODEL = "Qwen3-235B-A22B"
 VLLM_API_BASE = "http://10.10.20.181:3011/v1"
 VLLM_API_KEY = "sk-YOp8k71BXjxBTeZniPPvQlbGgciH0CB9WOWXkmuCzjfIZ5R8"
-EMBEDDING_MODEL = "Qwen3-Embedding-0.6B"
-EMBEDDING_API_BASE = "http://10.10.20.197:8006/v1"
+# The decommissioned interim embedding machine is no longer referenced; the
+# default is the OpenAI-compatible SiliconFlow endpoint serving BAAI/bge-m3
+# (override via E2E_EMBEDDING_* env vars for a local inference service).
+EMBEDDING_MODEL = os.environ.get("E2E_EMBEDDING_MODEL", "BAAI/bge-m3")
+EMBEDDING_API_BASE = os.environ.get(
+    "E2E_EMBEDDING_API_BASE", "https://api.siliconflow.cn/v1"
+)
+EMBEDDING_API_KEY = os.environ.get("E2E_EMBEDDING_API_KEY", "")
 
 # Use the existing test tenant
 TENANT_ID = "00000000-0000-0000-0000-000000000002"
@@ -261,6 +269,7 @@ def _rag_engine_env():
         "NATS_URL": NATS_URL,
         "EMBEDDING_MODEL": EMBEDDING_MODEL,
         "EMBEDDING_API_BASE": EMBEDDING_API_BASE,
+        "EMBEDDING_API_KEY": EMBEDDING_API_KEY,
         "MINIO_ENDPOINT": MINIO_ENDPOINT,
         "MINIO_ACCESS_KEY": MINIO_AK,
         "MINIO_SECRET_KEY": MINIO_SK,
@@ -285,7 +294,7 @@ def _kb_service_env():
         "NATS_PARSE_SUBJECT_V2": LOCAL_PARSE_SUBJECT_V2,
         "RAG_ENGINE_GRPC_ADDR": "localhost:50052",
         "GRPC_PORT": "50053",
-        "REDIS_URL": REDIS_URL,
+        "VALKEY_URL": REDIS_URL,
         "ANI_DEV_TENANT_ID": TENANT_ID,
     })
     return env
@@ -3354,7 +3363,7 @@ def main():
     log(f"  MinIO:     {SRV}:30900")
     log(f"  NATS:      {SRV}:31062")
     log(f"  Redis:     {SRV}:30453")
-    log(f"  Embedding: 10.10.20.197:8006")
+    log(f"  Embedding: {EMBEDDING_API_BASE} ({EMBEDDING_MODEL})")
     log(f"  LLM:       {VLLM_API_BASE} ({VLLM_MODEL})")
     log("")
     log("Local services:")

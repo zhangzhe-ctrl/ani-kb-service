@@ -64,14 +64,16 @@ from typing import Any
 # KB-SPLIT-P5B (#069) 拆分布局适配：本套件自 monorepo repo/services/kb-service
 # 平移至独立仓库 ani-kb-service（issue #068，squash 迁移）。路径基准由
 # 「monorepo repo/」改为「独立仓库根 + monorepo 检出」——kb-service 代码在
-# 本仓库，rag-engine 与 ani-gateway 仍留在 monorepo（依赖方；gateway 经
+# 本仓库；RAG-SPLIT-P2A（#005）起 rag-engine 亦迁入本仓 `rag-engine/`；
+# ani-gateway 仍留在 monorepo（依赖方；gateway 经
 # `go build -o bin/ani-gateway.exe ./services/ani-gateway` 构建后由本套件
 # 以 KB_SERVICE_GRPC_ADDR=localhost:50053 驱动，即 #069 路由切换指向）。
 KB_ROOT = Path(__file__).resolve().parents[2]  # ani-kb-service 仓库根
 ANI_WORKSPACE = KB_ROOT.parent                 # ANI 工作区（monorepo 所在）
 REPO = ANI_WORKSPACE / "repo"                  # monorepo repo/
 KB_SVC = KB_ROOT                               # 原 repo/services/kb-service
-RAG_ENGINE = REPO / "ai" / "rag-engine"
+# RAG-SPLIT-P2A（#005）：rag-engine 已迁入本仓 `rag-engine/`，仓根相对。
+RAG_ENGINE = KB_ROOT / "rag-engine"
 GATEWAY_EXE = REPO / "bin" / "ani-gateway.exe"
 E2E_LOG = KB_SVC / "tests" / "e2e" / "e2e_issue066_result.log"
 
@@ -394,7 +396,7 @@ def _kb_service_env() -> dict:
         "NATS_REBUILD_SUBJECT": LOCAL_REBUILD_SUBJECT,
         "RAG_ENGINE_GRPC_ADDR": "localhost:50052",
         "GRPC_PORT": "50053",
-        "REDIS_URL": REDIS_URL,
+        "VALKEY_URL": REDIS_URL,
         # 真实依赖：Milvus（向量 kb 自管）
         "MILVUS_ADDR": MILVUS_ADDR,
         "MILVUS_TOKEN": "",
@@ -1601,10 +1603,10 @@ def _degrade_redis_probe(kb_id: str):
       - Query 仍成功返回（会话功能不中断）
       - 会话消息仍落 DB（DB-only 持久化）—— kb_sessions + kb_messages
       - 降级实例 /metrics 上 kb_degradation_total{component="session_cache",
-        reason="redis_unavailable"}>0
+        reason="valkey_unavailable"}>0
     收尾：恢复主实例。
     """
-    log("── AC④-1: Redis 挂 → Query 走 DB-only ──")
+    log("── AC④-1: Valkey 挂 → Query 走 DB-only ──")
     global _main_kb_proc
     if _main_kb_proc is not None:
         _kill_proc(_main_kb_proc)
@@ -1614,7 +1616,7 @@ def _degrade_redis_probe(kb_id: str):
         time.sleep(2)
 
     kb_env = _kb_service_env()
-    kb_env["REDIS_URL"] = "redis://127.0.0.1:1/0"  # 不可达 → cache=None
+    kb_env["VALKEY_URL"] = "redis://127.0.0.1:1/0"  # 不可达 → cache=None
     kb_env["GRPC_PORT"] = "50053"
     p = _start([sys.executable, "main.py"], kb_env, KB_SVC, "kb-service-noredis")
     try:
@@ -1649,8 +1651,8 @@ def _degrade_redis_probe(kb_id: str):
               layer="真实依赖级")
         # 降级指标（降级实例 /metrics 可采集）
         deg = _extract_metric(raw_metrics, "kb_degradation_total") if raw_metrics else []
-        session_deg = [d for d in deg if "session_cache" in d and "redis_unavailable" in d]
-        check("AC④-1 Redis 挂 → kb_degradation_total{session_cache,redis_unavailable}>0",
+        session_deg = [d for d in deg if "session_cache" in d and "valkey_unavailable" in d]
+        check("AC④-1 Valkey 挂 → kb_degradation_total{session_cache,valkey_unavailable}>0",
               bool(session_deg), f"samples={session_deg[:2]}", layer="真实依赖级")
     finally:
         _kill_proc(p)

@@ -961,3 +961,248 @@ async def test_process_message_failed_docs_are_eligible():
 
     assert len(orchestrator.calls) == 1
     assert orchestrator.calls[0]["doc_id"] == DOC1
+
+
+# ── runtime endpoint resolution (issue-006) ─────────────────────────────────
+
+
+class _FakeInferenceClient:
+    """Fake ResolveInternalEndpoint client for the resolver tests.
+
+    ``fail_for`` maps a model name → exception raised on resolve; every
+    other model resolves to a canned endpoint whose ``served_model_name``
+    is canonicalized (``<model>:canonical``) so tests can tell the
+    resolver's canonical name apart from the KB config name.
+    """
+
+    def __init__(self, *, fail_for=None, base_url="http://inference.test:8000"):
+        self.fail_for = fail_for or {}
+        self.base_url = base_url
+        self.calls: list[tuple[str, str]] = []
+
+    async def resolve_endpoint(self, *, tenant_id, served_model_name):
+        self.calls.append((tenant_id, served_model_name))
+        exc = self.fail_for.get(served_model_name)
+        if exc is not None:
+            raise exc
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            base_url=self.base_url,
+            served_model_name=f"{served_model_name}:canonical",
+            task="embed",
+            status="running",
+        )
+
+
+class _RecordingVectorStore:
+    """Records recreate_collection calls (name, dim)."""
+
+    def __init__(self):
+        self.recreated: list[tuple[str, int]] = []
+
+    async def recreate_collection(self, *, name, dim):
+        self.recreated.append((name, dim))
+
+
+class _RecordingEmbedder:
+    """Records embed() probes; returns a configurable dimension."""
+
+    def __init__(self, *, dim: int = 768):
+        self.dim = dim
+        self.calls: list[tuple[str, str]] = []
+
+    async def embed(self, *, texts, model="", runtime_endpoint=""):
+        self.calls.append((model, runtime_endpoint))
+        return [[0.0] * self.dim for _ in texts], self.dim
+
+
+def _embed_resolution_error(model="bge-m3", cause="no published inference service"):
+    return (
+        f"cannot resolve inference runtime endpoint for model {model!r} "
+        f"(tenant {TENANT_ID}): {cause}"
+    )
+
+
+def _complete_calls(pool):
+    return [
+        (s, a) for s, a in _all_executes(pool)
+        if "UPDATE kb_operations" in s and "completed_at = now()" in s
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resolver_failure_fails_operation_without_parsing():
+    """Embedding endpoint resolution fails → the rebuild operation is
+    closed failed with a locatable message, no document is parsed, and
+    the KB is still restored to active by the finally block."""
+    pool = _RebuildMockPool(
+        kb_row=_kb_row(),
+        doc_rows={DOC1: _doc_row(DOC1)},
+        doc_ids=[DOC1],
+    )
+    orchestrator = _FakeOrchestrator()
+    client = _FakeInferenceClient(
+        fail_for={"bge-m3": RuntimeError("no published inference service")}
+    )
+    consumer = _make_consumer(pool, orchestrator, inference_service_client=client)
+    task_id = str(uuid.uuid4())
+
+    await consumer.process_message(_payload(task_id=task_id))
+
+    assert orchestrator.calls == []
+    assert client.calls == [(TENANT_ID, "bge-m3")]
+    executes = _all_executes(pool)
+    # No document reset either — the run stopped at the resolver.
+    assert not any(
+        "UPDATE kb_documents" in s and "parse_status = 'pending'" in s
+        for s, _ in executes
+    )
+    complete_calls = _complete_calls(pool)
+    assert len(complete_calls) == 1
+    assert complete_calls[0][1][1] == "failed"
+    result = json.loads(complete_calls[0][1][2])
+    assert result["error"] == _embed_resolution_error()
+    # The KB never stays locked in 'rebuilding'.
+    restore_calls = [
+        (s, a) for s, a in executes
+        if "UPDATE knowledge_bases" in s and "status = $2" in s
+    ]
+    assert len(restore_calls) == 1
+    assert restore_calls[0][1] == (
+        uuid.UUID(KB_ID), "active", "rebuilding", uuid.UUID(TENANT_ID),
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolver_failure_without_task_id_skips_parsing():
+    """No task_id: the run still stops at the failed resolver, with no
+    operation row to close."""
+    pool = _RebuildMockPool(
+        kb_row=_kb_row(),
+        doc_rows={DOC1: _doc_row(DOC1)},
+        doc_ids=[DOC1],
+    )
+    orchestrator = _FakeOrchestrator()
+    consumer = _make_consumer(
+        pool, orchestrator,
+        inference_service_client=_FakeInferenceClient(
+            fail_for={"bge-m3": RuntimeError("no published inference service")}
+        ),
+    )
+
+    await consumer.process_message(_payload(task_id=""))
+
+    assert orchestrator.calls == []
+    assert _complete_calls(pool) == []
+
+
+@pytest.mark.asyncio
+async def test_resolver_failure_does_not_recreate_collection():
+    """ORDERING regression: the destructive collection recreate must run
+    only after the embedding endpoint resolves. A resolver failure that
+    wiped the collection would leave the KB with zero vectors and no
+    documents refilled."""
+    pool = _RebuildMockPool(
+        kb_row=_kb_row(),
+        doc_rows={DOC1: _doc_row(DOC1)},
+        doc_ids=[DOC1],
+    )
+    orchestrator = _FakeOrchestrator()
+    vector_store = _RecordingVectorStore()
+    embedder = _RecordingEmbedder()
+    consumer = _make_consumer(
+        pool, orchestrator,
+        vector_store=vector_store,
+        embedder=embedder,
+        inference_service_client=_FakeInferenceClient(
+            fail_for={"bge-m3": RuntimeError("no published inference service")}
+        ),
+    )
+
+    await consumer.process_message(_payload())
+
+    assert vector_store.recreated == []
+    assert embedder.calls == []
+    assert orchestrator.calls == []
+
+
+@pytest.mark.asyncio
+async def test_dimension_probe_uses_resolved_endpoint_and_model():
+    """The probe must carry the resolved endpoint + canonical model name;
+    rag-engine rejects an empty endpoint with INVALID_ARGUMENT, which would
+    silently downgrade every rebuild to the env default dim."""
+    pool = _RebuildMockPool(
+        kb_row=_kb_row(),
+        doc_rows={DOC1: _doc_row(DOC1)},
+        doc_ids=[DOC1],
+    )
+    orchestrator = _FakeOrchestrator()
+    vector_store = _RecordingVectorStore()
+    embedder = _RecordingEmbedder(dim=1024)
+    consumer = _make_consumer(
+        pool, orchestrator,
+        vector_store=vector_store,
+        embedder=embedder,
+        inference_service_client=_FakeInferenceClient(),
+    )
+
+    await consumer.process_message(_payload())
+
+    assert embedder.calls == [
+        ("bge-m3:canonical", "http://inference.test:8000")
+    ]
+    assert vector_store.recreated == [(VECTOR_STORE_ID, 1024)]
+
+
+@pytest.mark.asyncio
+async def test_resolver_success_passes_endpoints_and_canonical_models():
+    """Regression: a successful resolution passes both runtime endpoints
+    through to every document parse and uses the canonical
+    served_model_name in place of the KB config name."""
+    kb_row = _kb_row()
+    kb_row["default_inference_service"] = "qwen2.5-7b"
+    pool = _RebuildMockPool(
+        kb_row=kb_row,
+        doc_rows={DOC1: _doc_row(DOC1)},
+        doc_ids=[DOC1],
+    )
+    orchestrator = _FakeOrchestrator()
+    client = _FakeInferenceClient()
+    consumer = _make_consumer(pool, orchestrator, inference_service_client=client)
+
+    await consumer.process_message(_payload())
+
+    assert client.calls == [(TENANT_ID, "bge-m3"), (TENANT_ID, "qwen2.5-7b")]
+    call = orchestrator.calls[0]
+    assert call["embed_runtime_endpoint"] == "http://inference.test:8000"
+    assert call["generate_runtime_endpoint"] == "http://inference.test:8000"
+    assert call["embedding_model"] == "bge-m3:canonical"
+    assert call["generate_model"] == "qwen2.5-7b:canonical"
+
+
+@pytest.mark.asyncio
+async def test_chat_resolver_failure_only_skips_summaries():
+    """Chat resolution is best-effort (summaries only): its failure leaves
+    the generate endpoint empty and the documents are still rebuilt."""
+    kb_row = _kb_row()
+    kb_row["default_inference_service"] = "qwen2.5-7b"
+    pool = _RebuildMockPool(
+        kb_row=kb_row,
+        doc_rows={DOC1: _doc_row(DOC1)},
+        doc_ids=[DOC1],
+    )
+    orchestrator = _FakeOrchestrator()
+    consumer = _make_consumer(
+        pool, orchestrator,
+        inference_service_client=_FakeInferenceClient(
+            fail_for={"qwen2.5-7b": RuntimeError("not running")}
+        ),
+    )
+
+    await consumer.process_message(_payload())
+
+    assert len(orchestrator.calls) == 1
+    call = orchestrator.calls[0]
+    assert call["embed_runtime_endpoint"] == "http://inference.test:8000"
+    assert call["generate_runtime_endpoint"] == ""

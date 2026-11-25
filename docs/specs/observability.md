@@ -15,12 +15,13 @@
   - `db`：数据库连接池（asyncpg，gRPC loop）；
   - `outbox_dispatcher`：outbox 投递器已启动；
   - `grpc`：gRPC server 已启动。
-- **只上报不门控**：`outbox_db`（outbox 池）、`session_cache`（Redis）、
+- **只上报不门控**：`outbox_db`（outbox 池）、`session_cache`（Valkey）、
   `parse_consumer`、`rebuild_consumer`。
 - **依赖健康上报项**（`_probe_dependencies`，**绝不门控**）：
   - `nats`：`_nats_client.is_connected`；
-  - `rag_engine` / `milvus` / `minio`：`asyncio.gather(_probe_tcp(...))`，1s 超时。
-- **理由**：NATS/rag-engine/Milvus/MinIO 宕机均属设计内降级或快速失败，
+  - `rag_engine` / `milvus` / `rustfs`：`asyncio.gather(_probe_tcp(...))`，1s 超时
+    （`valkey` 上报项同法，地址取 `VALKEY_URL`）。
+- **理由**：NATS/rag-engine/Milvus/RustFS 宕机均属设计内降级或快速失败，
   不应把 kb-service 从 Service endpoints 摘除（ADR §五-阶段3）。
 
 ## 2. 领域指标（AC2）
@@ -67,7 +68,7 @@
 1. **消费者先订阅后启动 dispatcher**：lifespan 内 NATS → session_cache →
    parse consumer → rebuild consumer → outbox dispatcher → gRPC server；
    停机逆序。
-2. **双事件循环资源绑定**：gRPC loop（后台线程，servicer + `_db_pool` + Redis）
+2. **双事件循环资源绑定**：gRPC loop（后台线程，servicer + `_db_pool` + Valkey）
    与 uvicorn loop（dispatcher + consumers + `_outbox_pool`）独立；
    **跨 loop 不复用 asyncpg 连接/客户端**（asyncpg 连接绑定创建时 loop）。
 3. **JetStream ack 语义**：

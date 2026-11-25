@@ -1,4 +1,7 @@
-"""D1 对象自管：minio SDK 直连 kb 自有 bucket（issue-058, ADR §D1）。
+"""D1 对象自管：RustFS（S3 兼容对象存储）直连 kb 自有 bucket（issue-058, ADR §D1）。
+
+RustFS 为 S3 兼容存储，无专用 Python SDK——客户端继续使用 minio SDK
+（S3 协议兼容，连接行为不变）。
 
 kb 不再经 Core objects 中转登记/预签名，新建自有 bucket（默认
 ``ani-kb-docs``，e2e compose 先例名），key 规则：
@@ -9,7 +12,7 @@ kb 不再经 Core objects 中转登记/预签名，新建自有 bucket（默认
 上传三步流（ADR §D1）：
     1. kb 签发预签名 PUT（本模块 ``presigned_put_object``，走
        publicEndpoint/NodePort 对外视角——前端浏览器可达）
-    2. 前端直传 MinIO（不经过 kb/Core）
+    2. 前端直传 RustFS（不经过 kb/Core）
     3. complete 端点 HeadObject 校验（本模块 ``stat_object``，走
        internal/ClusterIP 视角——集群内取用）后登记 pending 文档
 
@@ -35,7 +38,7 @@ minio SDK 为同步实现（urllib3 连接池，线程安全）：本模块以
 ``asyncio.to_thread`` 包装调用，gRPC handler（_grpc_loop 协程）与
 uvicorn loop（consumer）都可直接 await，不阻塞事件循环。
 
-懒导入 SDK：进程启动不依赖 MinIO 可达；``client``/``public_client``
+懒导入 SDK：进程启动不依赖 RustFS 可达；``client``/``public_client``
 注入点供单测 fake（需实现 presigned_put_object / presigned_get_object /
 stat_object / put_object 方法）。
 """
@@ -54,25 +57,26 @@ logger = logging.getLogger(__name__)
 
 
 class ObjectStoreError(Exception):
-    """直连 MinIO 操作失败（minio SDK 异常的统一包装）。"""
+    """直连 RustFS 操作失败（minio SDK 异常的统一包装）。"""
 
 
 class ObjectNotFoundError(ObjectStoreError):
     """HeadObject 校验失败：对象不存在（NoSuchKey / 404）。
 
-    与 MinIO 网络不可达区分开——complete 端点把本错误映射为业务
+    与 RustFS 网络不可达区分开——complete 端点把本错误映射为业务
     拒绝 FAILED_PRECONDITION（对象未上传就登记是客户端流程违约），
     其余 ObjectStoreError 映射 UNAVAILABLE（基础设施故障）。
     """
 
 
-def normalize_minio_endpoint(endpoint: str) -> str:
-    """MINIO_ENDPOINT / MINIO_PUBLIC_ENDPOINT → minio SDK endpoint。
+def normalize_rustfs_endpoint(endpoint: str) -> str:
+    """RUSTFS_ENDPOINT / RUSTFS_PUBLIC_ENDPOINT → minio SDK endpoint。
 
-    沿用 .env 已有键（Core Go 同键 OBJECT_STORE_*, 语义一致）：形如
-    ``localhost:9000``（内网）或 ``10.10.1.66:31950``（NodePort 对外）。
-    minio SDK 的 endpoint 参数要求不带 scheme（secure 布尔单独传），
-    允许传入带 http/https scheme 的值时剥掉 scheme。
+    新键 RUSTFS_*（旧键 MINIO_ENDPOINT / MINIO_PUBLIC_ENDPOINT 经
+    config AliasChoices 回退，同语义）：形如 ``localhost:9000``（内网）
+    或 ``10.10.1.66:31950``（NodePort 对外）。minio SDK 的 endpoint 参数
+    要求不带 scheme（secure 布尔单独传），允许传入带 http/https scheme
+    的值时剥掉 scheme。
     """
     endpoint = endpoint.strip()
     if "://" in endpoint:
@@ -81,10 +85,10 @@ def normalize_minio_endpoint(endpoint: str) -> str:
     return endpoint
 
 
-class MinioObjectStore:
-    """kb 自有 MinIO bucket 的异步客户端封装（同步 SDK + to_thread 桥接）。
+class RustfsObjectStore:
+    """kb 自有 RustFS bucket 的异步客户端封装（同步 minio SDK + to_thread 桥接）。
 
-    生产默认懒连接：首次操作时按 settings.minio_* 创建 minio SDK
+    生产默认懒连接：首次操作时按 settings.rustfs_* 创建 minio SDK
     ``Minio`` 客户端（失败在首个操作上抛 ObjectStoreError）。两个
     endpoint 各一个客户端：
         ``_internal_client``：stat_object / HeadObject（集群内取用）
@@ -107,26 +111,26 @@ class MinioObjectStore:
         client: Any = None,
         public_client: Any = None,
     ) -> None:
-        self._endpoint = endpoint if endpoint is not None else settings.minio_endpoint
+        self._endpoint = endpoint if endpoint is not None else settings.rustfs_endpoint
         # public endpoint: explicit arg or settings; empty string (either
         # source) means "single-node / dev — both views coincide" and
         # falls back to the internal endpoint (ADR §一-1.6).
         explicit_public = (
             public_endpoint
             if public_endpoint is not None
-            else settings.minio_public_endpoint
+            else settings.rustfs_public_endpoint
         )
         self._public_endpoint = explicit_public or self._endpoint
-        self._access_key = access_key if access_key is not None else settings.minio_access_key
-        self._secret_key = secret_key if secret_key is not None else settings.minio_secret_key
-        self._bucket = bucket if bucket is not None else settings.minio_bucket
-        self._region = region if region is not None else settings.minio_region
+        self._access_key = access_key if access_key is not None else settings.rustfs_access_key
+        self._secret_key = secret_key if secret_key is not None else settings.rustfs_secret_key
+        self._bucket = bucket if bucket is not None else settings.rustfs_bucket
+        self._region = region if region is not None else settings.rustfs_region
         self._presign_ttl = (
             presign_ttl_seconds
             if presign_ttl_seconds is not None
-            else settings.minio_presign_ttl_seconds
+            else settings.rustfs_presign_ttl_seconds
         )
-        self._secure = secure if secure is not None else settings.minio_secure
+        self._secure = secure if secure is not None else settings.rustfs_secure
         self._client = client          # 注入：内部视角 fake（stat）
         self._public_client = public_client  # 注入：对外视角 fake（presign）
         self._internal_built: Any = None
@@ -148,7 +152,7 @@ class MinioObjectStore:
         from minio import Minio
 
         return Minio(
-            normalize_minio_endpoint(endpoint),
+            normalize_rustfs_endpoint(endpoint),
             access_key=self._access_key or None,
             secret_key=self._secret_key or None,
             secure=self._secure,
@@ -181,7 +185,7 @@ class MinioObjectStore:
         key 规则见模块 docstring（正本 ``{kb_id}/{doc_id}``）。仅授权
         PUT 单一动词（minio presigned_put_object 固定 PUT，无 GET/List
         泄露面）。expires 上限 7 天（SDK 校验），kb 默认 900s
-        （MINIO_PRESIGN_TTL_SECONDS，Core Go 先例 15 分钟）。
+        （RUSTFS_PRESIGN_TTL_SECONDS，Core Go 先例 15 分钟）。
 
         region 已在构造器固定，SDK 退化为纯本地 SigV4 字符串拼接
         （无 GetBucketLocation 网络请求），故直接调用（不经 to_thread）：
@@ -213,7 +217,7 @@ class MinioObjectStore:
           视角 URL 给 rag-engine 下载文档正本——集群内取用走最短路径，
           不暴露对外 NodePort（ADR §D1 line 138）。
         - ``view="public"``（NodePort）：**前端**取用图片产物——URL 由
-          浏览器直连 MinIO 打开，必须签发对外可达地址（与
+          浏览器直连 RustFS 打开，必须签发对外可达地址（与
           ``presigned_put_object`` 同视角；对齐 Core Go
           ``SignedDownloadURL`` 先例：内网地址链接只在集群内可解析，
           集群外 DNS 失败）。
@@ -343,7 +347,7 @@ class MinioObjectStore:
 
 
 def _is_no_such_key(exc: Exception) -> bool:
-    """minio SDK NoSuchKey 识别（懒导入，进程启动不依赖 minio 可达）。"""
+    """minio SDK NoSuchKey 识别（懒导入，进程启动不依赖 RustFS 可达）。"""
     from minio.error import S3Error
 
     return isinstance(exc, S3Error) and getattr(exc, "code", None) == "NoSuchKey"
@@ -352,12 +356,12 @@ def _is_no_such_key(exc: Exception) -> bool:
 # 进程级单例（懒构造，构造无 IO；多租户共享 bucket，租户隔离由
 # key 前缀 {kb_id}/ 承载）。同步 SDK 无 loop 绑定问题，单例可被
 # kb 进程的两个事件循环（uvicorn / _grpc_loop）直接共享。
-_default_object_store: MinioObjectStore | None = None
+_default_object_store: RustfsObjectStore | None = None
 
 
-def get_default_object_store() -> MinioObjectStore:
-    """Return the process-wide MinioObjectStore singleton (lazy connect)."""
+def get_default_object_store() -> RustfsObjectStore:
+    """Return the process-wide RustfsObjectStore singleton (lazy connect)."""
     global _default_object_store
     if _default_object_store is None:
-        _default_object_store = MinioObjectStore()
+        _default_object_store = RustfsObjectStore()
     return _default_object_store

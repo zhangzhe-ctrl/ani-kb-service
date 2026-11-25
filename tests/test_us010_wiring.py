@@ -3,11 +3,11 @@
 Verifies the SPEC §6.1 algorithm that was left as TODO in US-009:
 
 1. Query persists kb_messages (user + assistant) and appends both to the
-   Redis session cache, then returns the rag-engine response with the
+   Valkey session cache, then returns the rag-engine response with the
    resolved session_id.
 
 These tests use a mock asyncpg pool/conn, a mock rag-engine client factory,
-and a mock SessionCache factory so no real DB/rag-engine/Redis is required.
+and a mock SessionCache factory so no real DB/rag-engine/Valkey is required.
 They focus on the wiring (cache + DB writes) rather than the SQL behavior
 (covered by repository tests).
 """
@@ -30,7 +30,7 @@ TENANT_ID = "11111111-1111-1111-1111-111111111111"
 KB_ID = "22222222-2222-2222-2222-222222222222"
 
 
-# ── Query: kb_messages + Redis session cache ──────────────────────────────────
+# ── Query: kb_messages + Valkey session cache ──────────────────────────────────
 
 
 class _QueryMockConn:
@@ -122,7 +122,7 @@ class _MockRetrieveService:
 
 class _MockSessionCache:
     """Records append_message calls; list_recent_messages returns appended
-    messages (simulates Redis read-after-write)."""
+    messages (simulates Valkey read-after-write)."""
 
     def __init__(self):
         self.appended: list[dict] = []
@@ -179,7 +179,7 @@ def _make_query_servicer(*, pool=None, rag_grpc=None, retrieve_svc=None, cache=N
 
 
 def test_query_persists_user_and_assistant_messages_and_caches():
-    """AC3: Query writes kb_messages (user + assistant) + Redis session cache."""
+    """AC3: Query writes kb_messages (user + assistant) + Valkey session cache."""
     pool = _QueryMockPool()
     servicer, cache = _make_query_servicer(pool=pool)
     ctx = _make_context()
@@ -217,7 +217,7 @@ def test_query_persists_user_and_assistant_messages_and_caches():
     assert "insert_message" in [e[0] for e in between]
     assert [e[0] for e in between].count("BEGIN") == 0  # no nested tx
 
-    # Redis cache: both user and assistant appended
+    # Valkey cache: both user and assistant appended
     assert len(cache.appended) == 2
     assert cache.appended[0]["role"] == "user"
     assert cache.appended[0]["content"] == "hi"
@@ -371,7 +371,7 @@ def test_query_failure_persists_placeholder_and_failed_audit():
             servicer._query(req, ctx)
         )
 
-    # 1) assistant error placeholder: DB (3rd conn) + Redis cache
+    # 1) assistant error placeholder: DB (3rd conn) + Valkey cache
     placeholder_conn = pool.conns[2]
     assert "insert_message" in [e[0] for e in placeholder_conn.events]
     asst = [a for a in cache.appended if a.get("role") == "assistant"]
@@ -521,7 +521,7 @@ def test_query_reuses_provided_session_id():
 
 def test_query_works_without_cache_factory_returning_none():
     """Query degrades to DB-only when session cache factory returns None
-    (Redis unavailable, SPEC §7.3)."""
+    (Valkey unavailable, SPEC §7.3)."""
     pool = _QueryMockPool()
 
     def cache_factory():

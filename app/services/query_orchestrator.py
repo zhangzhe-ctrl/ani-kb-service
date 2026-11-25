@@ -14,7 +14,7 @@ behavior (qa_service.py lines 471 / 522 / 576):
 
 Multi-turn history (Plan §0.1 / §2.1):
   The caller (grpc_server.Query) persists the current-turn user message
-  to DB + Redis BEFORE invoking this orchestrator, then loads history
+  to DB + Valkey BEFORE invoking this orchestrator, then loads history
   (which therefore INCLUDES the current-turn user). Generate RPC
   appends ``question`` as the final USER message (reproduces the legacy
   {query_str} template), so the current-turn user appears twice — this
@@ -37,6 +37,14 @@ logger = logging.getLogger(__name__)
 
 # Plan step 8A: NO_RESULT_ANSWER matches legacy qa_service.py line 79.
 NO_RESULT_ANSWER = "未检索到与问题相关的内容，无法回答。"
+
+# Completion budget for the answer-generating Generate/GenerateStream calls.
+# The client default (2048) is sized for GPU-class throughput; on a CPU vLLM
+# (~10 tokens/s) 2048 tokens take ~200s, which blows both the rag-engine
+# total budget and the client deadline and loses the whole answer. 512 tokens
+# (~50s) keeps the round inside the deadline while still allowing a full
+# answer for RAG responses.
+ANSWER_MAX_TOKENS = 512
 
 
 # ── Streaming events (issue-038: Retrieve server-streaming RPC) ──────────────
@@ -177,7 +185,7 @@ class QueryOrchestrator:
 
         # 4. rag-engine.Generate RPC (LLM call happens here).
         #    history includes the current-turn user message (reproduces
-        #    legacy behavior: kb-service appends user to Redis before calling
+        #    legacy behavior: kb-service appends user to Valkey before calling
         #    rag-engine). Generate RPC appends question as the final USER
         #    message (reproduces {query_str} template) → current-turn user
         #    appears twice (legacy behavior, intentional).
@@ -187,6 +195,7 @@ class QueryOrchestrator:
             context=sources,
             history=history,
             inference_service_name=inference_service_name,
+            max_tokens=ANSWER_MAX_TOKENS,
             runtime_endpoint=generate_runtime_endpoint,
         )
 
@@ -296,6 +305,7 @@ class QueryOrchestrator:
             context=sources,
             history=history,
             inference_service_name=inference_service_name,
+            max_tokens=ANSWER_MAX_TOKENS,
             runtime_endpoint=generate_runtime_endpoint,
         ):
             content = str(tok.get("content", "") or "")

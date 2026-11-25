@@ -2,7 +2,7 @@
 
 图片产物取用闭环：Gateway 把 ``GET /knowledge-bases/{kb_id}/objects?object_id=``
 转发到本 RPC，kb 签发**对外视角**（NodePort）预签名 GET URL 后回传；
-调用方（前端浏览器）凭 URL 直连 MinIO 取字节。object_id 语义 = ``{bucket}/{key}``，与
+调用方（前端浏览器）凭 URL 直连 RustFS 取字节。object_id 语义 = ``{bucket}/{key}``，与
 markdown 占位 ``[图片: caption](object_id)`` 中的字面一致。
 
 覆盖点：
@@ -16,7 +16,7 @@ markdown 占位 ``[图片: caption](object_id)`` 中的字面一致。
 5. KB 存在性门禁：未知 KB → NOT_FOUND，且不签发 URL。
 6. 基础设施故障：presign 抛 ObjectStoreError → UNAVAILABLE。
 
-No real DB/MinIO — recording fake conn + fake object store.
+No real DB/RustFS — recording fake conn + fake object store.
 """
 import os
 import sys
@@ -66,9 +66,9 @@ class _FakeContext:
 
 
 class _FakeObjectStore:
-    """Recording fake of MinioObjectStore's servicer-facing surface."""
+    """Recording fake of RustfsObjectStore's servicer-facing surface."""
 
-    def __init__(self, *, bucket=BUCKET, presign_url="http://minio/get", ttl=900,
+    def __init__(self, *, bucket=BUCKET, presign_url="http://rustfs/get", ttl=900,
                  presign_exc=None):
         self._bucket = bucket
         self._presign_url = presign_url
@@ -157,10 +157,10 @@ async def test_get_object_url_parses_object_id_and_signs_key():
 
     result = await servicer._get_object_url(_req(), _FakeContext())
 
-    # The key handed to MinIO is exactly the object_id's key part (image key),
+    # The key handed to RustFS is exactly the object_id's key part (image key),
     # signed against the public view (frontend fetch, browser outside cluster).
     assert store.calls == [("presign_get", IMAGE_KEY, "public")]
-    assert result.url == f"http://minio/get?{IMAGE_KEY}"
+    assert result.url == f"http://rustfs/get?{IMAGE_KEY}"
     assert result.expires_seconds == 600
 
 
@@ -259,7 +259,7 @@ async def test_get_object_url_kb_missing_maps_not_found():
 async def test_get_object_url_presign_failure_maps_unavailable():
     """presign 基础设施故障 → UNAVAILABLE。"""
     conn = _MockConn()
-    store = _FakeObjectStore(presign_exc=ObjectStoreError("minio down"))
+    store = _FakeObjectStore(presign_exc=ObjectStoreError("rustfs down"))
     servicer = _make_servicer(conn, store)
     ctx = _FakeContext()
 

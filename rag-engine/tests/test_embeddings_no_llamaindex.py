@@ -76,7 +76,7 @@ def test_resolve_base_adds_http_scheme():
 
 
 def test_embedding_api_base_default_is_empty():
-    """ADR 盘点 #5 / R4-b: the decommissioned 10.10.20.197 default is cleared.
+    """ADR 盘点 #5 / R4-b: the decommissioned interim default is cleared.
 
     The key survives only as a deprecated no-op; it must never carry an
     endpoint default again.
@@ -85,7 +85,6 @@ def test_embedding_api_base_default_is_empty():
 
     assert settings.embedding_api_base == ""
     assert settings.vllm_api_base == ""
-    assert "10.10.20.197" not in settings.embedding_api_base
 
 
 # ── M2: per-model registry ─────────────────────────────────────────────────

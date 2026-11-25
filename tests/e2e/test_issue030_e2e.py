@@ -30,8 +30,10 @@ from pathlib import Path
 
 # ── paths ────────────────────────────────────────────────────────────────────
 REPO = Path(__file__).resolve().parents[4]  # repo/
+KB_ROOT = Path(__file__).resolve().parents[2]  # ani-kb-service 仓库根
 KB_SVC = REPO / "services" / "kb-service"
-RAG_ENGINE = REPO / "ai" / "rag-engine"
+# RAG-SPLIT-P2A（#005）：rag-engine 已迁入本仓 `rag-engine/`，仓根相对。
+RAG_ENGINE = KB_ROOT / "rag-engine"
 GATEWAY_EXE = REPO / "bin" / "ani-gateway.exe"
 E2E_LOG = KB_SVC / "tests" / "e2e" / "e2e_result.log"
 
@@ -253,8 +255,13 @@ def start_rag_engine():
         "MILVUS_ADDR": MILVUS_ADDR,
         "DATABASE_URL": PG_URL,
         "NATS_URL": NATS_URL,
-        "EMBEDDING_MODEL": "Qwen3-Embedding-0.6B",
-        "EMBEDDING_API_BASE": "http://10.10.20.197:8006/v1",
+        "EMBEDDING_MODEL": "BAAI/bge-m3",
+        # The interim embedding machine is decommissioned; default to the
+        # OpenAI-compatible SiliconFlow endpoint (override via env).
+        "EMBEDDING_API_BASE": os.environ.get(
+            "E2E_EMBEDDING_API_BASE", "https://api.siliconflow.cn/v1"
+        ),
+        "EMBEDDING_API_KEY": os.environ.get("E2E_EMBEDDING_API_KEY", ""),
         # MinIO — for image extraction & upload during parsing
         "MINIO_ENDPOINT": MINIO_ENDPOINT,
         "MINIO_ACCESS_KEY": MINIO_AK,
@@ -283,8 +290,9 @@ def start_kb_service():
         "NATS_URL": NATS_URL,
         "RAG_ENGINE_ADDR": "localhost:8001",
         "GRPC_PORT": "50053",
-        # Redis best-effort; use server Redis
-        "REDIS_URL": f"redis://:ani_dev_password@{SRV}:30453/0",
+        # Valkey best-effort; use server Valkey (legacy REDIS_URL env name kept
+        # readable by kb via AliasChoices, but new name preferred)
+        "VALKEY_URL": f"redis://:ani_dev_password@{SRV}:30453/0",
     })
     py = sys.executable
     _start([py, "main.py"], env, KB_SVC, "kb-service")
@@ -784,7 +792,7 @@ def main():
     log(f"  MinIO:     {SRV}:30900")
     log(f"  NATS:      {SRV}:31062")
     log(f"  Redis:     {SRV}:30453")
-    log(f"  Embedding: 10.10.20.197:8006")
+    log(f"  Embedding: SiliconFlow OpenAI-compatible endpoint (BAAI/bge-m3)")
     log(f"  LLM:       {VLLM_API_BASE} ({VLLM_MODEL})")
     log("")
     log("Test file types:")

@@ -12,3 +12,14 @@ __pycache__
 .pytest_cache
 .mypy_cache
 .ruff_cache
+
+# 本地环境文件可能含凭据，绝不入镜像（`COPY . .` 会一并复制）；
+# .env.example 是模板，保留可用。用 `.env.*` 覆盖 .env.local/.env.prod 等
+# 变体——只拦 `.env` 会漏掉它们（对齐 kb 根 .dockerignore 同名约定）。
+.env
+.env.*
+!.env.example
+
+# 测试代码运行时不需要（约 866KB），门禁在 CI 的 gate job 中执行，
+# 与 kb 根 .dockerignore 的 tests 排除保持一致（镜像瘦身）。
+tests

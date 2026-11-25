@@ -27,3 +27,8 @@ __pycache__
 # 开发/文档产物（运行时不需要，门禁在 CI 中执行）
 docs
 tests
+
+# 同仓独立服务目录：rag-engine 自带 Dockerfile/依赖树/独立 .venv，不属 kb 镜像
+# 内容。Dockerfile 用 `COPY .`，构建上下文是仓库根，必须在此拦截，
+# 否则 rag 源码与其 venv 会被打进 kb 镜像（RAG-SPLIT-P2A / issue-005 盘点 #13）。
+rag-engine/

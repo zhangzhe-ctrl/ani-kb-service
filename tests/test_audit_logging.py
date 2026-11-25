@@ -279,9 +279,9 @@ def _make_servicer(conn, *, vector_store=None, object_store=None):
 
 
 class _FakeObjectStore:
-    """MinioObjectStore fake for D1 object paths (issue-058/059): records
+    """RustfsObjectStore fake for D1 object paths (issue-058/059): records
     presigned_put_object + remove_object/remove_objects_by_prefix calls
-    instead of hitting a real MinIO endpoint."""
+    instead of hitting a real RustFS endpoint."""
 
     def __init__(self):
         self.calls: list[tuple[str, dict]] = []
@@ -289,7 +289,7 @@ class _FakeObjectStore:
 
     async def presigned_put_object(self, **kwargs):
         self.calls.append(("presigned_put_object", kwargs))
-        return f"http://minio.test/put?{kwargs['key']}"
+        return f"http://rustfs.test/put?{kwargs['key']}"
 
     async def remove_object(self, **kwargs):
         self.calls.append(("remove_object", kwargs))

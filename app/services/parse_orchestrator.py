@@ -47,7 +47,7 @@ import time
 import uuid
 from typing import Any, Protocol, runtime_checkable
 
-from app.object_store import MinioObjectStore, get_default_object_store
+from app.object_store import RustfsObjectStore, get_default_object_store
 from app.observability import metrics
 from app.observability.correlation import corr
 from app.repositories import chunk as chunk_repo
@@ -168,7 +168,7 @@ class ParseOrchestrator:
             exposing parse/embed/generate.
         vector_store: Independent Milvus vector store (D1 self-managed vectors,
             issue-056); defaults to the process-wide store.
-        object_store: kb-owned MinIO object store (#058 D1 对象自管). Used to
+        object_store: kb-owned RustFS object store (#058 D1 对象自管). Used to
             sign the internal-view (ClusterIP) presigned GET URL for the
             original document and to direct-upload parse image artifacts;
             defaults to the process-wide store.
@@ -180,7 +180,7 @@ class ParseOrchestrator:
         db_pool: Any,
         rag_engine_client: _RagEngineClient,
         vector_store: MilvusVectorStore | None = None,
-        object_store: MinioObjectStore | None = None,
+        object_store: RustfsObjectStore | None = None,
     ) -> None:
         self._pool = db_pool
         self._rag_engine = rag_engine_client
@@ -310,7 +310,7 @@ class ParseOrchestrator:
                 img_ext = chunk.get("image_format", "png") or "png"
                 # OSS key path matches legacy ImageUploader.upload() format:
                 # {bucket}/{prefix}/images/{uuid}.{ext}
-                # (minio_client.py line 49: key = f"{object_prefix}/images/{uuid.uuid4().hex}.{ext}")
+                # (rustfs_client.py line 49: key = f"{object_prefix}/images/{uuid.uuid4().hex}.{ext}")
                 img_key = f"{kb_id}/{doc_id}/images/{uuid.uuid4().hex}.{img_ext}"
                 await self._object_store.put_object(
                     key=img_key,
@@ -322,7 +322,7 @@ class ParseOrchestrator:
                 # [图片: caption](url), caption defaults to "图片".
                 # The URL is the kb-owned object path "{bucket}/{key}"
                 # (matches legacy ImageUploader.upload() return value,
-                # minio_client.py line 57: return f"{self._bucket}/{key}").
+                # rustfs_client.py line 57: return f"{self._bucket}/{key}").
                 oss_url = f"{self._object_store.bucket}/{img_key}"
                 image_links.append(
                     _IMAGE_LINK_TEMPLATE.format(caption="图片", url=oss_url)

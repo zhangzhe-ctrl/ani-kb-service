@@ -128,7 +128,7 @@ class RagEngineClientProtocol(Protocol):
                                     system prompt (DEFAULT_CONTEXT_TEMPLATE).
             history:                Chat history INCLUDING the current-turn
                                     user message (reproduces legacy behavior
-                                    where kb-service appends user to Redis
+                                    where kb-service appends user to Valkey
                                     before calling rag-engine).
             inference_service_name: vLLM service name; empty uses the default
                                     model (rag-engine ``settings.vllm_model``).
@@ -255,6 +255,7 @@ class ParseOrchestratorProtocol(Protocol):
         chunk_size: int,
         vector_store_id: str,
         embedding_model: str = "",
+        generate_model: str = "",
         embed_runtime_endpoint: str = "",
         generate_runtime_endpoint: str = "",
         run_id: str = "",
@@ -278,6 +279,9 @@ class ParseOrchestratorProtocol(Protocol):
             embedding_model: Per-KB embedding model name (from the KB row's
                             ``embedding_model`` column); empty uses the
                             rag-engine server default.
+            generate_model:  Per-KB chat model name (from the KB's default
+                            inference service); drives the best-effort
+                            summary Generate RPC; empty skips summaries.
             embed_runtime_endpoint: Cluster runtime endpoint of the KB owner's
                             published **embedding** inference service (resolved
                             from ``embedding_model``); empty falls back to the
@@ -347,7 +351,7 @@ class QueryOrchestratorProtocol(Protocol):
                                     (``kb_{kb_id without dashes}``).
             history:                Chat history INCLUDING the current-turn
                                     user message (reproduces legacy behavior:
-                                    kb-service appends user to Redis before
+                                    kb-service appends user to Valkey before
                                     calling rag-engine). Generate RPC appends
                                     `question` as the final USER message,
                                     so the current-turn user appears twice —

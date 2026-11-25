@@ -11,7 +11,7 @@ produces parent + child chunks:
 
     - Tables / code blocks (``content_type`` in
       :data:`INDIVISIBLE_TYPES`) become atomic child chunks — never split.
-    - Images are extracted to MinIO and inlined as ``[图片: …](oss_url)``
+    - Images are extracted to RustFS and inlined as ``[图片: …](oss_url)``
       markdown links, which flow into the surrounding text/parent segment
       (NOT a standalone chunk). The link itself stays atomically intact via
       the sentence splitter's markdown-link rule.

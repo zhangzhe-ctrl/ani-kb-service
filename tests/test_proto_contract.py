@@ -2,11 +2,11 @@
 
 把拆分事务中的 proto 契约固化为可执行断言（对应 docs/specs/proto-contract.md）：
 
-1. pin（对上）：kb.v1 + common.v1 归 kb 仓库，`services/kb-service/proto/`
+1. pin（对上）：kb.v1 + common.v1 归 kb 仓库，`proto/`（独立仓仓根）
    为单一真源；Go 侧镜像 `api/proto/` 必须逐字节一致（sha256）。
 2. pin（对 rag）：`rag.v1` 与 rag-engine 共同 pin 同一版本——两侧源
-   `services/kb-service/proto/rag/v1/rag.proto` 与
-   `ai/rag-engine/app/grpc/rag.proto` 逐字节一致；RagEngine 服务面
+   `proto/rag/v1/rag.proto` 与同仓 `rag-engine/app/grpc/rag.proto` 逐字节一致
+   （RAG-SPLIT-P2A：rag 目录已迁入本仓，不再经并排 ANI 检出解析）；RagEngine 服务面
    （Parse/Embed/Generate/GenerateStream）与 EmbedResponse 扁平 float
    数组约定（vectors_flat=1 / dimension=2 / count=3）固化。
 3. 上传契约（D1）：预签名 PUT 时效（默认 900s、非正数本地拒绝）、key 规则
@@ -32,8 +32,11 @@ _SERVICE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 # 同一工作区（P5A 选型：工作区根 ani-kb-service，monorepo 为兄弟目录 repo/）。
 # 镜像根优先取「并排 monorepo repo/」，其次兼容历史 monorepo 内布局
 # （repo/services/kb-service，上两级即 repo/）；两者都不在（真独立检出）时
-# _REPO_ROOT 指向不存在路径，pin 组按 P5A 既有语义 skip，仓库内 pin 语义由
+# _REPO_ROOT 指向不存在路径，跨仓 pin 组（kb.v1 / common.v1 /
+# inference.internal.v1）按 P5A 既有语义 skip，仓库内 pin 语义由
 # 「生成物 ↔ proto 源一致」测试组继续强制。
+# RAG-SPLIT-P2A（#005）：rag.v1 镜像已随 rag-engine 迁入本仓 `rag-engine/`，
+# 改同仓相对路径，**不再依赖本解析**（仅余对上三组跨仓）。
 def _resolve_repo_root():
     sibling = os.path.abspath(os.path.join(_SERVICE_ROOT, "..", "repo"))
     if os.path.isdir(os.path.join(sibling, "api", "proto")):
@@ -52,7 +55,7 @@ from app.api.grpc_server import KBServiceServicer
 from app.generated.common.v1 import common_pb2
 from app.generated.kb.v1 import kb_service_pb2 as kb_pb
 from app.generated.kb.v1 import kb_service_pb2_grpc as kb_grpc
-from app.object_store import MinioObjectStore, ObjectStoreError
+from app.object_store import RustfsObjectStore, ObjectStoreError
 from app.rag_engine import rag_pb2
 
 TENANT_ID = "11111111-1111-1111-1111-111111111111"
@@ -62,6 +65,7 @@ IDEMPOTENCY_KEY = "44444444-4444-4444-4444-444444444444"
 BUCKET = "ani-kb-docs"
 
 # 单一真源（kb-service 侧）与其镜像（对 rag-engine / Go 侧）。
+# RAG-SPLIT-P2A：rag.v1 镜像是本仓 `rag-engine/`（同仓相对，不经 _REPO_ROOT）。
 _PIN = {
     "kb.v1": (
         os.path.join(_SERVICE_ROOT, "proto", "kb", "v1", "kb_service.proto"),
@@ -73,7 +77,7 @@ _PIN = {
     ),
     "rag.v1": (
         os.path.join(_SERVICE_ROOT, "proto", "rag", "v1", "rag.proto"),
-        os.path.join(_REPO_ROOT, "ai", "rag-engine", "app", "grpc", "rag.proto"),
+        os.path.join(_SERVICE_ROOT, "rag-engine", "app", "grpc", "rag.proto"),
     ),
     # 内部推理端点解析（inference.internal.v1）：文件目录跟随上游 Go 生成物
     # 路径 inference/resolver/v1（服务 InferenceEndpointResolver，上游 #196 起
@@ -104,12 +108,13 @@ def test_proto_source_pinned_byte_identical_across_repos(name):
     """pin = 两侧源 byte-identical。任一侧漂移，本契约测试失败。"""
     source, mirror = _PIN[name]
     assert os.path.isfile(source), f"missing kb-service source: {source}"
-    if not os.path.isfile(mirror):
-        # KB-SPLIT-P5A（issue #068）：镜像位于 ANI monorepo（api/proto/、
-        # ai/rag-engine/），独立仓库检出内不存在。镜像侧一致性由 monorepo
-        # 消费方（Gateway Go 生成物 / rag-engine）在依赖方切换（#069）时保证；
-        # 本仓库内 pin 语义由「生成物 ↔ proto 源一致」测试组继续强制。
+    if not os.path.isfile(mirror) and name != "rag.v1":
+        # KB-SPLIT-P5A（issue #068）：跨仓镜像位于 ANI monorepo（api/proto/），
+        # 独立仓库检出内不存在。镜像侧一致性由 monorepo 消费方（Go 生成物）在
+        # 依赖方切换（#069）时保证；本仓库内 pin 语义由「生成物 ↔ proto 源一致」
+        # 测试组继续强制。rag.v1 镜像自 RAG-SPLIT-P2A 起同仓，缺失即失败。
         pytest.skip(f"mirror not present in standalone checkout: {mirror}")
+    assert os.path.isfile(mirror), f"missing same-repo mirror: {mirror}"
     assert _sha256(source) == _sha256(mirror), (
         f"{name} drifted: {source} != {mirror} — sync both sides before regenerating"
     )
@@ -300,9 +305,9 @@ class _FakeMinioClient:
 
 @pytest.mark.asyncio
 async def test_upload_presign_rejects_non_positive_ttl_locally():
-    """时效非正数在本地拒绝（不发起 MinIO 往返）。"""
-    public = _FakeMinioClient("http://minio/put")
-    store = MinioObjectStore(bucket=BUCKET, presign_ttl_seconds=0, public_client=public)
+    """时效非正数在本地拒绝（不发起 RustFS 往返）。"""
+    public = _FakeMinioClient("http://rustfs/put")
+    store = RustfsObjectStore(bucket=BUCKET, presign_ttl_seconds=0, public_client=public)
     with pytest.raises(ObjectStoreError, match="invalid presign TTL"):
         await store.presigned_put_object(key=f"{KB_ID}/{DOC_ID}")
     assert public.calls == []
@@ -311,8 +316,8 @@ async def test_upload_presign_rejects_non_positive_ttl_locally():
 @pytest.mark.asyncio
 async def test_upload_key_rule_is_kb_id_slash_doc_id():
     """key 规则（ADR §D1）：正本 ``{kb_id}/{doc_id}``，无文件名后缀。"""
-    public = _FakeMinioClient("http://minio/put")
-    store = MinioObjectStore(bucket=BUCKET, presign_ttl_seconds=900, public_client=public)
+    public = _FakeMinioClient("http://rustfs/put")
+    store = RustfsObjectStore(bucket=BUCKET, presign_ttl_seconds=900, public_client=public)
 
     await store.presigned_put_object(key=f"{KB_ID}/{DOC_ID}")
 
@@ -324,9 +329,9 @@ async def test_upload_key_rule_is_kb_id_slash_doc_id():
 async def test_upload_dual_view_semantics():
     """双视角 URL 语义：PUT→public（前端直传）；GET internal→internal
     （rag-engine 集群内下载），GET public→public（浏览器取图片产物）。"""
-    internal = _FakeMinioClient("http://minio.internal")
-    public = _FakeMinioClient("http://minio.public")
-    store = MinioObjectStore(
+    internal = _FakeMinioClient("http://rustfs.internal")
+    public = _FakeMinioClient("http://rustfs.public")
+    store = RustfsObjectStore(
         bucket=BUCKET, presign_ttl_seconds=900,
         client=internal, public_client=public,
     )
@@ -350,7 +355,7 @@ async def test_upload_dual_view_semantics():
 @pytest.mark.asyncio
 async def test_upload_get_presign_rejects_unknown_view():
     """未知视角 → ObjectStoreError（契约封闭性）。"""
-    store = MinioObjectStore(
+    store = RustfsObjectStore(
         bucket=BUCKET, client=_FakeMinioClient("i"), public_client=_FakeMinioClient("p")
     )
     with pytest.raises(ObjectStoreError, match="invalid presign view"):

@@ -12,13 +12,13 @@ Verifies GetDocumentUploadURL (presign) + CompleteDocumentUpload wiring:
    request self-report).
 3. HeadObject rejection: object not found (ObjectNotFoundError) aborts
    FAILED_PRECONDITION BEFORE any DB write — no ghost pending row, no
-   outbox event; empty object (size 0) same. MinIO down (plain
+   outbox event; empty object (size 0) same. RustFS down (plain
    ObjectStoreError) aborts UNAVAILABLE without a write.
 4. Idempotent replay: a prior complete with the same key returns the
    recorded task; a duplicate (kb, doc) under a different key aborts
    ALREADY_EXISTS before create_document trips the pk UNIQUE.
 
-No real DB/MinIO — recording fake conn (test_us010_wiring.py pattern) +
+No real DB/RustFS — recording fake conn (test_us010_wiring.py pattern) +
 fake object store.
 """
 import asyncio
@@ -70,9 +70,9 @@ class _FakeContext:
 
 
 class _FakeObjectStore:
-    """Recording fake of MinioObjectStore's servicer-facing surface."""
+    """Recording fake of RustfsObjectStore's servicer-facing surface."""
 
-    def __init__(self, *, stat=None, stat_exc=None, presign_url="http://minio/put"):
+    def __init__(self, *, stat=None, stat_exc=None, presign_url="http://rustfs/put"):
         self.calls: list[tuple] = []
         self._stat = stat if stat is not None else {"size": 1024}
         self._stat_exc = stat_exc
@@ -238,14 +238,14 @@ async def test_presign_uses_kb_own_key_and_defers_registration():
     assert result.doc_id
     # D1 key rule: {kb_id}/{doc_id}, no filename suffix.
     assert result.storage_path == f"{KB_ID}/{result.doc_id}"
-    assert result.upload_url == "http://minio/put"
+    assert result.upload_url == "http://rustfs/put"
     # Presign was served by kb's own object store (not Core).
     assert store.calls == [("presign", f"{KB_ID}/{result.doc_id}")]
     # Registration deferred: no kb_documents INSERT on the presign path.
     assert "insert_kb_documents" not in _kinds(conn)
 
 
-async def test_presign_minio_down_maps_unavailable_not_audited():
+async def test_presign_rustfs_down_maps_unavailable_not_audited():
     """Presign infra failure → UNAVAILABLE, no doc.create failure audit
     (same treatment as the Core-down path it replaces)."""
     from app.api.grpc_server import ObjectStoreError as _OSE  # same class
@@ -388,8 +388,8 @@ async def test_complete_empty_object_rejects_registration():
     assert "insert_outbox_events" not in kinds
 
 
-async def test_complete_minio_down_maps_unavailable_without_audit():
-    """MinIO unreachable (non-NoSuchKey) → UNAVAILABLE infrastructure
+async def test_complete_rustfs_down_maps_unavailable_without_audit():
+    """RustFS unreachable (non-NoSuchKey) → UNAVAILABLE infrastructure
     failure; NOT the FAILED_PRECONDITION business rejection, and no
     failure audit (same code family as the presign path)."""
     conn = _CompleteMockConn()

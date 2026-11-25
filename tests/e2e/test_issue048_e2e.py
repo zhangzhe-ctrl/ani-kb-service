@@ -252,7 +252,7 @@ def _kb_service_env():
         "NATS_PARSE_SUBJECT": f"ani.tasks.kb.parse.e2e048.{E2E_TAG}",
         "RAG_ENGINE_GRPC_ADDR": "localhost:50052",
         "GRPC_PORT": "50053",
-        "REDIS_URL": REDIS_URL,
+        "VALKEY_URL": REDIS_URL,
         "KB_PARSE_CONSUMER_ENABLED": "false",
         "ANI_DEV_TENANT_ID": TENANT_ID,
     })

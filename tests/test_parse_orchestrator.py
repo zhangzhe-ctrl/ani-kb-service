@@ -21,7 +21,7 @@ Covers all Acceptance Criteria:
 - _sanitize_error: redacts paths/tokens, truncates 500 chars
 - Equivalence test: same input → same kb_chunks row count and content
 
-Uses fakes for MinioObjectStore, RagEngine client, asyncpg pool — no real
+Uses fakes for RustfsObjectStore, RagEngine client, asyncpg pool — no real
 services. chunk_repo.write_chunks and doc_repo.update_parse_status are mocked.
 """
 import json
@@ -146,9 +146,9 @@ class _FakeRagEngine:
 
 
 class _FakeObjectStore:
-    """Fake kb-owned MinioObjectStore (#058 D1 对象自管).
+    """Fake kb-owned RustfsObjectStore (#058 D1 对象自管).
 
-    Mirrors the subset of MinioObjectStore used by ParseOrchestrator:
+    Mirrors the subset of RustfsObjectStore used by ParseOrchestrator:
     ``presigned_get_object`` (internal-view URL for the original document),
     ``put_object`` (image artifact direct upload) and the ``bucket`` property
     (markdown link prefix ``{bucket}/{key}``).
@@ -335,6 +335,18 @@ def _patch_repos(*, existing_doc=None):
 def test_parse_orchestrator_satisfies_protocol():
     svc, _, _, _ = _make_service()
     assert isinstance(svc, ParseOrchestratorProtocol)
+
+
+# isinstance() on a runtime_checkable Protocol only checks attribute
+# presence, not signatures — so a drifted keyword would go unnoticed and
+# blow up at call time with TypeError. Both consumers derive their own
+# private Protocol copies from this one; assert the real signature matches.
+def test_protocol_signature_matches_implementation():
+    import inspect
+
+    proto = inspect.signature(ParseOrchestratorProtocol.process_document)
+    impl = inspect.signature(ParseOrchestrator.process_document)
+    assert list(proto.parameters) == list(impl.parameters)
 
 
 # AC: pending → parsing → indexing → ready

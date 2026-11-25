@@ -6,7 +6,7 @@ by code review:
 1. ``/readyz`` gating semantics — ``ok`` is gated by exactly db pool +
    outbox dispatcher + gRPC server; ``session_cache`` / consumers are
    reported but never gate; the reported dependency health (NATS / rag-engine
-   / Milvus / MinIO) never gates (AC1).
+   / Milvus / RustFS) never gates (AC1).
 2. ``/metrics`` serialises kb's private registry in Prometheus text format
    (AC7) and every metric family uses only bounded labels — identifiers
    (tenant_id / kb_id / document_id / run_id) are never labels (AC2).
@@ -63,10 +63,10 @@ async def _get(path):
 async def _all_dependencies_down():
     return {
         "nats": {"healthy": False, "detail": "down"},
-        "redis": {"healthy": False, "detail": "down"},
+        "valkey": {"healthy": False, "detail": "down"},
         "rag_engine": {"healthy": False, "detail": "down"},
         "milvus": {"healthy": False, "detail": "down"},
-        "minio": {"healthy": False, "detail": "down"},
+        "rustfs": {"healthy": False, "detail": "down"},
     }
 
 
@@ -86,7 +86,7 @@ def _set_core_gates(monkeypatch, *, db="up", dispatcher="up", grpc="up"):
 
 async def test_readyz_ok_when_core_gates_up_even_if_dependencies_down(monkeypatch):
     """AC1: db + outbox dispatcher + gRPC up ⇒ ok, regardless of NATS /
-    rag-engine / Milvus / MinIO reachability (report-only, never gating)."""
+    rag-engine / Milvus / RustFS reachability (report-only, never gating)."""
     _set_core_gates(monkeypatch)
 
     resp = await _get("/readyz")
@@ -104,7 +104,7 @@ async def test_readyz_ok_when_core_gates_up_even_if_dependencies_down(monkeypatc
     assert components["rebuild_consumer"] is False
     # Dependency health is surfaced for observability only.
     assert body["dependencies"]["nats"]["healthy"] is False
-    assert body["dependencies"]["redis"]["healthy"] is False
+    assert body["dependencies"]["valkey"]["healthy"] is False
     assert body["dependencies"]["milvus"]["healthy"] is False
 
 
@@ -147,14 +147,14 @@ async def test_probe_tcp_unreachable_is_reported_not_raised():
     assert result["detail"]
 
 
-async def test_probe_dependencies_reports_redis_and_never_gates(monkeypatch):
-    """Redis is surfaced as a report-only dependency: an unreachable Redis
-    (probed from settings.redis_url) yields an unhealthy report and must NOT
-    flip /readyz to degraded — Redis down is in-design DB-only degradation."""
+async def test_probe_dependencies_reports_valkey_and_never_gates(monkeypatch):
+    """Valkey is surfaced as a report-only dependency: an unreachable Valkey
+    (probed from settings.valkey_url) yields an unhealthy report and must NOT
+    flip /readyz to degraded — Valkey down is in-design DB-only degradation."""
     real_probe = main._probe_dependencies
-    monkeypatch.setattr(main.settings, "redis_url", "redis://127.0.0.1:1/0")
+    monkeypatch.setattr(main.settings, "valkey_url", "redis://127.0.0.1:1/0")
     _set_core_gates(monkeypatch)
-    # Restore the real probe so the redis derivation under test actually runs.
+    # Restore the real probe so the valkey derivation under test actually runs.
     monkeypatch.setattr(main, "_probe_dependencies", real_probe)
 
     resp = await _get("/readyz")
@@ -162,7 +162,7 @@ async def test_probe_dependencies_reports_redis_and_never_gates(monkeypatch):
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
-    assert body["dependencies"]["redis"]["healthy"] is False
+    assert body["dependencies"]["valkey"]["healthy"] is False
 
 
 async def test_metrics_endpoint_serves_prometheus_text():
@@ -202,7 +202,7 @@ async def test_metric_labels_are_bounded_no_identifiers():
     metrics.inc_consumer_retry("rebuild")
     metrics.observe_parse_run("failure", 0.1)
     metrics.inc_no_result_gate("low_score")
-    metrics.inc_degradation("redis", "unavailable")
+    metrics.inc_degradation("valkey", "unavailable")
     metrics.inc_presign("complete", False)
 
     seen_labels: set[str] = set()

@@ -1,11 +1,11 @@
-"""Tests for the Redis session cache (issue-008 / US-010, SPEC §6.1, FR-9).
+"""Tests for the Valkey session cache (issue-008 / US-010, SPEC §6.1, FR-9).
 
 Verifies:
 - append_message issues RPUSH + EXPIRE(24h) + LTRIM(20) in a pipeline.
 - list_messages reads and JSON-decodes the cached list entries.
-- The cache is best-effort: Redis failures are swallowed (Query still works).
+- The cache is best-effort: Valkey failures are swallowed (Query still works).
 
-Uses a mock Redis client so no real Redis is required.
+Uses a mock Valkey client so no real Valkey is required.
 """
 import asyncio
 import json
@@ -58,8 +58,8 @@ class _MockPipeline:
         return self._results
 
 
-class _MockRedis:
-    """Mock redis.asyncio client with pipeline() + lrange()."""
+class _MockValkey:
+    """Mock valkey.asyncio client with pipeline() + lrange()."""
 
     def __init__(self):
         self.pipeline_obj = _MockPipeline()
@@ -73,7 +73,7 @@ class _MockRedis:
     async def lrange(self, key, start, stop):
         self._lrange_calls.append((key, start, stop))
         if self._raise_on == "lrange":
-            raise RuntimeError("redis down")
+            raise RuntimeError("valkey down")
         return self.lrange_result
 
 
@@ -82,11 +82,11 @@ class _MockRedis:
 
 @pytest.mark.asyncio
 async def test_append_message_issues_rpush_expire_ltrim():
-    redis = _MockRedis()
-    cache = SessionCache(redis=redis)
+    valkey = _MockValkey()
+    cache = SessionCache(valkey=valkey)
     await cache.append_message(session_id=SESSION_ID, role="user", content="hi")
 
-    ops = redis.pipeline_obj.ops
+    ops = valkey.pipeline_obj.ops
     assert ("rpush", (f"{KEY_PREFIX}{SESSION_ID}", json.dumps({"role": "user", "content": "hi"}))) in ops
     assert ("expire", (f"{KEY_PREFIX}{SESSION_ID}", SESSION_TTL_SECONDS)) in ops
     # LTRIM keeps most recent 20: -20..-1
@@ -100,13 +100,13 @@ async def test_append_message_ttl_is_24h():
 
 @pytest.mark.asyncio
 async def test_append_message_includes_extra_fields():
-    redis = _MockRedis()
-    cache = SessionCache(redis=redis)
+    valkey = _MockValkey()
+    cache = SessionCache(valkey=valkey)
     await cache.append_message(
         session_id=SESSION_ID, role="assistant", content="answer",
         sources=[{"doc_id": "d1"}], input_tokens=10, output_tokens=5,
     )
-    entry = redis.pipeline_obj.ops[0][1][1]
+    entry = valkey.pipeline_obj.ops[0][1][1]
     decoded = json.loads(entry)
     assert decoded["role"] == "assistant"
     assert decoded["content"] == "answer"
@@ -115,12 +115,12 @@ async def test_append_message_includes_extra_fields():
 
 
 @pytest.mark.asyncio
-async def test_append_message_swallows_redis_error():
-    """Redis failure must not propagate to the caller (best-effort cache)."""
-    redis = _MockRedis()
+async def test_append_message_swallows_valkey_error():
+    """Valkey failure must not propagate to the caller (best-effort cache)."""
+    valkey = _MockValkey()
     # Make pipeline.execute raise
-    redis.pipeline_obj.execute = AsyncMock(side_effect=RuntimeError("redis down"))
-    cache = SessionCache(redis=redis)
+    valkey.pipeline_obj.execute = AsyncMock(side_effect=RuntimeError("valkey down"))
+    cache = SessionCache(valkey=valkey)
     # Should not raise
     await cache.append_message(session_id=SESSION_ID, role="user", content="hi")
 
@@ -130,51 +130,51 @@ async def test_append_message_swallows_redis_error():
 
 @pytest.mark.asyncio
 async def test_list_messages_decodes_json_entries():
-    redis = _MockRedis()
-    redis.lrange_result = [
+    valkey = _MockValkey()
+    valkey.lrange_result = [
         json.dumps({"role": "user", "content": "q"}).encode("utf-8"),
         json.dumps({"role": "assistant", "content": "a"}).encode("utf-8"),
     ]
-    cache = SessionCache(redis=redis)
+    cache = SessionCache(valkey=valkey)
     msgs = await cache.list_messages(session_id=SESSION_ID, limit=20)
     assert len(msgs) == 2
     assert msgs[0]["role"] == "user"
     assert msgs[1]["content"] == "a"
     # lrange called with key + 0..limit-1
-    assert redis._lrange_calls[0][0] == f"{KEY_PREFIX}{SESSION_ID}"
-    assert redis._lrange_calls[0][1] == 0
+    assert valkey._lrange_calls[0][0] == f"{KEY_PREFIX}{SESSION_ID}"
+    assert valkey._lrange_calls[0][1] == 0
 
 
 @pytest.mark.asyncio
-async def test_list_messages_returns_empty_on_redis_error():
-    redis = _MockRedis()
-    redis._raise_on = "lrange"
-    cache = SessionCache(redis=redis)
+async def test_list_messages_returns_empty_on_valkey_error():
+    valkey = _MockValkey()
+    valkey._raise_on = "lrange"
+    cache = SessionCache(valkey=valkey)
     msgs = await cache.list_messages(session_id=SESSION_ID)
     assert msgs == []
 
 
 @pytest.mark.asyncio
 async def test_list_messages_skips_invalid_json_entries():
-    redis = _MockRedis()
-    redis.lrange_result = [
+    valkey = _MockValkey()
+    valkey.lrange_result = [
         json.dumps({"role": "user", "content": "ok"}).encode("utf-8"),
         b"not-json",
         json.dumps({"role": "assistant", "content": "a"}).encode("utf-8"),
     ]
-    cache = SessionCache(redis=redis)
+    cache = SessionCache(valkey=valkey)
     msgs = await cache.list_messages(session_id=SESSION_ID)
     assert len(msgs) == 2  # invalid entry skipped
 
 
 @pytest.mark.asyncio
 async def test_list_messages_handles_string_entries():
-    """If redis returns str (decode_responses=True), entries still decode."""
-    redis = _MockRedis()
-    redis.lrange_result = [
+    """If valkey returns str (decode_responses=True), entries still decode."""
+    valkey = _MockValkey()
+    valkey.lrange_result = [
         json.dumps({"role": "user", "content": "q"}),
     ]
-    cache = SessionCache(redis=redis)
+    cache = SessionCache(valkey=valkey)
     msgs = await cache.list_messages(session_id=SESSION_ID)
     assert msgs[0]["content"] == "q"
 

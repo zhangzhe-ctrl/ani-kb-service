@@ -33,7 +33,7 @@ async def create_document(
     """INSERT a new kb_documents row (parse_status='pending') and return it.
 
     `doc_id` is optional: if provided, the UUID is set explicitly (used by
-    GetDocumentUploadURL which pre-reserves the id before the MinIO upload);
+    GetDocumentUploadURL which pre-reserves the id before the RustFS upload);
     otherwise Postgres generates it via gen_random_uuid().
 
     `object_id` is the kb self-managed object identity (``{bucket}/{key}``,

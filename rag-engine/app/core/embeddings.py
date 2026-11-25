@@ -16,7 +16,7 @@ service directly rather than routing through the AI Gateway.
 R4-b (fail-fast): there is **no** server-side fallback endpoint. An empty
 ``runtime_endpoint`` is a contract violation and raises
 :class:`MissingRuntimeEndpoint`; the gRPC layer maps it to
-``INVALID_ARGUMENT``. The interim machine ``10.10.20.197:8006`` is gone.
+``INVALID_ARGUMENT``. The interim embedding machine is gone.
 
 We implement a custom :class:`OpenAICompatibleEmbedding` rather than using
 ``llama_index.embeddings.openai.OpenAIEmbedding`` because the latter

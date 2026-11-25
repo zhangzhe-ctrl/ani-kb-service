@@ -26,6 +26,7 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from contextlib import asynccontextmanager
 
 import pytest
@@ -298,6 +299,25 @@ def test_build_parse_consumer_returns_consumer():
     )
     assert isinstance(consumer, ParseConsumer)
     assert consumer._subject == SUBJECT_V2
+    assert consumer._durable == PARSE_DURABLE
+
+
+def test_build_parse_consumer_honours_durable_override():
+    """A deployment-specific durable must reach the JetStream binding.
+
+    Two kb-service deployments (different databases) sharing one NATS
+    cluster form a single consume group when their durable names collide,
+    so an instance can ack away a message whose document lives in the other
+    deployment's database (the document then stays pending forever).
+    """
+    consumer = build_parse_consumer(
+        nats_client=_FakeNATS(),
+        db_pool=_MockPool(),
+        orchestrator=_FakeOrchestrator(),
+        subject=SUBJECT_V2,
+        durable="kb-parse-consumer-p4test",
+    )
+    assert consumer._durable == "kb-parse-consumer-p4test"
 
 
 # ── start/stop lifecycle ──────────────────────────────────────────────────
@@ -1241,6 +1261,242 @@ async def test_doc_deleted_mid_parse_skips_close_out():
     )
     await consumer.process_message(_make_payload(task_id=TASK_ID))
     assert _operation_updates(pool) == []
+
+
+# ── runtime endpoint resolution (issue-006) ─────────────────────────────────
+
+
+class _FakeInferenceClient:
+    """Fake ResolveInternalEndpoint client for the resolver tests.
+
+    ``fail_for`` maps a model name → exception raised on resolve; every
+    other model resolves to a canned endpoint whose ``served_model_name``
+    is canonicalized (``<model>:canonical``) so tests can tell the
+    resolver's canonical name apart from the KB config name.
+    """
+
+    def __init__(self, *, fail_for=None, base_url="http://inference.test:8000"):
+        self.fail_for = fail_for or {}
+        self.base_url = base_url
+        self.calls: list[tuple[str, str]] = []
+
+    async def resolve_endpoint(self, *, tenant_id, served_model_name):
+        self.calls.append((tenant_id, served_model_name))
+        exc = self.fail_for.get(served_model_name)
+        if exc is not None:
+            raise exc
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            base_url=self.base_url,
+            served_model_name=f"{served_model_name}:canonical",
+            task="embed",
+            status="running",
+        )
+
+
+def _embed_resolution_error(model="bge-m3", cause="no published inference service"):
+    return (
+        f"cannot resolve inference runtime endpoint for model {model!r} "
+        f"(tenant {TENANT_ID}): {cause}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolver_failure_fails_doc_and_run_without_calling_rag():
+    """Embedding endpoint resolution fails → the doc and the run are
+    marked failed with a locatable message, and rag-engine is never
+    called (issue-004 would reject an empty endpoint with
+    INVALID_ARGUMENT)."""
+    nats = _FakeNATS()
+    expected = _embed_resolution_error()
+    doc_row = _make_doc_row()
+    doc_row["parse_status"] = "failed"
+    doc_row["error_message"] = expected
+    pool = _MockPool(doc_row=doc_row, kb_row=_make_kb_row())
+    orchestrator = _FakeOrchestrator()
+    client = _FakeInferenceClient(
+        fail_for={"bge-m3": RuntimeError("no published inference service")}
+    )
+    consumer = ParseConsumer(
+        nats_client=nats,
+        db_pool=pool,
+        orchestrator=orchestrator,
+        subject=SUBJECT_V2,
+        inference_service_client=client,
+    )
+
+    await consumer.process_message(_make_payload(task_id=TASK_ID))
+
+    # No rag-engine call at all — the run never started.
+    assert orchestrator.calls == []
+    assert client.calls == [(TENANT_ID, "bge-m3")]
+
+    # kb_documents got a terminal failed status carrying the reason.
+    doc_updates = [
+        (sql, args)
+        for conn in pool._conns
+        for (sql, args) in conn.executes
+        if "UPDATE kb_documents" in sql
+    ]
+    assert len(doc_updates) == 1
+    assert doc_updates[0][1][0] == uuid.UUID(DOC_ID)
+    assert doc_updates[0][1][1] == "failed"
+    assert doc_updates[0][1][2] == expected
+
+    # The operation closed as failed and the intent audit row flipped.
+    updates = _operation_updates(pool)
+    assert len(updates) == 1
+    _assert_complete(updates[0], status="failed")
+    _assert_result_update(
+        pool, action="doc.parse", error_code="PARSE_FAILED",
+        error_msg=expected, parse_status="failed",
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolver_failure_does_not_downgrade_ready_document():
+    """A redelivered message for an already-ingested document must not be
+    flipped to failed by a transient resolver outage: the ready-skip lives
+    in the orchestrator, which runs *after* resolution."""
+    nats = _FakeNATS()
+    doc_row = _make_doc_row()
+    doc_row["parse_status"] = "ready"
+    doc_row["chunk_count"] = 42
+    pool = _MockPool(doc_row=doc_row, kb_row=_make_kb_row())
+    orchestrator = _FakeOrchestrator()
+    consumer = ParseConsumer(
+        nats_client=nats,
+        db_pool=pool,
+        orchestrator=orchestrator,
+        subject=SUBJECT_V2,
+        inference_service_client=_FakeInferenceClient(
+            fail_for={"bge-m3": RuntimeError("no published inference service")}
+        ),
+    )
+
+    await consumer.process_message(_make_payload(task_id=TASK_ID))
+
+    assert orchestrator.calls == []
+    # The document keeps its terminal ready state and stays untouched.
+    assert not any(
+        "UPDATE kb_documents" in sql
+        for conn in pool._conns
+        for (sql, _args) in conn.executes
+    )
+    # The operation is left open for the next delivery rather than failed.
+    assert _operation_updates(pool) == []
+
+
+@pytest.mark.asyncio
+async def test_resolver_failure_without_task_id_still_fails_doc():
+    """No task_id in the payload (pre-change message): the doc is still
+    marked failed, there is simply no operation row to close."""
+    nats = _FakeNATS()
+    expected = _embed_resolution_error()
+    doc_row = _make_doc_row()
+    doc_row["parse_status"] = "failed"
+    doc_row["error_message"] = expected
+    pool = _MockPool(doc_row=doc_row, kb_row=_make_kb_row())
+    orchestrator = _FakeOrchestrator()
+    consumer = ParseConsumer(
+        nats_client=nats,
+        db_pool=pool,
+        orchestrator=orchestrator,
+        subject=SUBJECT_V2,
+        inference_service_client=_FakeInferenceClient(
+            fail_for={"bge-m3": RuntimeError("no published inference service")}
+        ),
+    )
+
+    await consumer.process_message(_make_payload())
+
+    assert orchestrator.calls == []
+    assert _operation_updates(pool) == []
+    assert any(
+        "UPDATE kb_documents" in sql and args[1] == "failed"
+        for conn in pool._conns
+        for (sql, args) in conn.executes
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolver_success_passes_endpoints_and_canonical_models():
+    """Regression: a successful resolution passes both runtime endpoints
+    through to the orchestrator and uses the canonical served_model_name
+    in place of the KB config name."""
+    nats = _FakeNATS()
+    kb_row = _make_kb_row()
+    kb_row["default_inference_service"] = "qwen2.5-7b"
+    pool = _MockPool(doc_row=_make_doc_row(), kb_row=kb_row)
+    orchestrator = _FakeOrchestrator()
+    client = _FakeInferenceClient()
+    consumer = ParseConsumer(
+        nats_client=nats,
+        db_pool=pool,
+        orchestrator=orchestrator,
+        subject=SUBJECT_V2,
+        inference_service_client=client,
+    )
+
+    await consumer.process_message(_make_payload())
+
+    assert client.calls == [(TENANT_ID, "bge-m3"), (TENANT_ID, "qwen2.5-7b")]
+    call = orchestrator.calls[0]
+    assert call["embed_runtime_endpoint"] == "http://inference.test:8000"
+    assert call["generate_runtime_endpoint"] == "http://inference.test:8000"
+    assert call["embedding_model"] == "bge-m3:canonical"
+    assert call["generate_model"] == "qwen2.5-7b:canonical"
+
+
+@pytest.mark.asyncio
+async def test_chat_resolver_failure_only_skips_summary():
+    """Chat resolution is best-effort (summary only): its failure leaves
+    the generate endpoint empty (so the summary is skipped) and the parse
+    still runs."""
+    nats = _FakeNATS()
+    kb_row = _make_kb_row()
+    kb_row["default_inference_service"] = "qwen2.5-7b"
+    pool = _MockPool(doc_row=_make_doc_row(), kb_row=kb_row)
+    orchestrator = _FakeOrchestrator()
+    consumer = ParseConsumer(
+        nats_client=nats,
+        db_pool=pool,
+        orchestrator=orchestrator,
+        subject=SUBJECT_V2,
+        inference_service_client=_FakeInferenceClient(
+            fail_for={"qwen2.5-7b": RuntimeError("not running")}
+        ),
+    )
+
+    await consumer.process_message(_make_payload())
+
+    assert len(orchestrator.calls) == 1
+    call = orchestrator.calls[0]
+    assert call["embed_runtime_endpoint"] == "http://inference.test:8000"
+    assert call["generate_runtime_endpoint"] == ""
+
+
+@pytest.mark.asyncio
+async def test_no_resolver_client_keeps_empty_endpoints():
+    """Local/unit setups without a resolver client keep the pre-existing
+    behavior: empty endpoints, KB config model names untouched."""
+    nats = _FakeNATS()
+    pool = _MockPool(doc_row=_make_doc_row(), kb_row=_make_kb_row())
+    orchestrator = _FakeOrchestrator()
+    consumer = ParseConsumer(
+        nats_client=nats,
+        db_pool=pool,
+        orchestrator=orchestrator,
+        subject=SUBJECT_V2,
+    )
+
+    await consumer.process_message(_make_payload())
+
+    call = orchestrator.calls[0]
+    assert call["embed_runtime_endpoint"] == ""
+    assert call["generate_runtime_endpoint"] == ""
+    assert call["embedding_model"] == "bge-m3"
 
 
 # ── config (KB-SPLIT-P4A: v2 sole path, no flag) ─────────────────────────────

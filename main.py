@@ -4,7 +4,7 @@ Starts the KBService gRPC server on the configured port. FastAPI is exposed
 alongside for health/readiness; business RPCs are served over gRPC.
 
 US-010 wires the async DB pool, the outbox dispatcher (polls outbox_events and
-publishes to NATS `ani.tasks.kb.parse.v2`), and the Redis session cache factory.
+publishes to NATS `ani.tasks.kb.parse.v2`), and the Valkey session cache factory.
 
 Startup order:
   1. start the dedicated gRPC event loop on a background thread
@@ -181,35 +181,36 @@ async def _build_nats_client():
 
 
 def _build_session_cache():
-    """Build a singleton SessionCache from settings; None if Redis unavailable.
+    """Build a singleton SessionCache from settings; None if Valkey unavailable.
 
-    Query degrades to DB-only persistence when Redis is down (SPEC §7.3).
+    Query degrades to DB-only persistence when Valkey is down (SPEC §7.3).
     Built once at startup so each Query RPC reuses the same connection pool
-    instead of constructing a new Redis client per call.
+    instead of constructing a new Valkey client per call.
 
-    The Redis client is created on the dedicated gRPC event loop because
-    redis.asyncio connections bind to the event loop they were created on,
+    The Valkey client is created on the dedicated gRPC event loop because
+    valkey.asyncio connections bind to the event loop they were created on,
     and SessionCache.append_message is called from the gRPC servicer (which
     runs on the gRPC loop).
 
-    Note: aioredis.from_url() and SessionCache.__init__ do NOT open connections
-    (lazy connect on first command), so a construction failure here does not
-    leak a connection pool — no explicit close is needed in the error path.
+    Note: valkey.asyncio.from_url() and SessionCache.__init__ do NOT open
+    connections (lazy connect on first command), so a construction failure
+    here does not leak a connection pool — no explicit close is needed in
+    the error path.
     """
     try:
-        import redis.asyncio as aioredis
+        import valkey.asyncio
 
         from app.session.cache import SessionCache
 
         async def _create():
-            client = aioredis.from_url(settings.redis_url, decode_responses=False)
-            return SessionCache(redis=client)
+            client = valkey.asyncio.from_url(settings.valkey_url, decode_responses=False)
+            return SessionCache(valkey=client)
 
         loop = _grpc_server_module._grpc_loop
         future = asyncio.run_coroutine_threadsafe(_create(), loop)
         return future.result()
     except Exception as e:  # noqa: BLE001 — best-effort cache wiring
-        logger.warning("Redis session cache unavailable (Query will be DB-only): %s", e)
+        logger.warning("Valkey session cache unavailable (Query will be DB-only): %s", e)
         return None
 
 
@@ -305,11 +306,12 @@ async def lifespan(app: FastAPI):
                 orchestrator=orchestrator,
                 subject=settings.nats_parse_subject_v2,
                 inference_service_client=_inference_service_grpc,
+                durable=settings.nats_parse_durable,
             )
             await _parse_consumer.start()
             logger.info(
-                "parse consumer started (subject=%s)",
-                settings.nats_parse_subject_v2,
+                "parse consumer started (subject=%s durable=%s)",
+                settings.nats_parse_subject_v2, settings.nats_parse_durable,
             )
         except Exception:  # noqa: BLE001 — best-effort, service still starts
             logger.exception("parse consumer failed to start (continuing)")
@@ -356,11 +358,12 @@ async def lifespan(app: FastAPI):
                     vector_store=get_default_vector_store(),
                     embedder=_rag_engine_grpc,
                     inference_service_client=_inference_service_grpc,
+                    durable=settings.nats_rebuild_durable,
                 )
                 await _rebuild_consumer.start()
                 logger.info(
-                    "rebuild consumer started (subject=%s)",
-                    settings.nats_rebuild_subject,
+                    "rebuild consumer started (subject=%s durable=%s)",
+                    settings.nats_rebuild_subject, settings.nats_rebuild_durable,
                 )
             except Exception:  # noqa: BLE001 — best-effort, service still starts
                 logger.exception("rebuild consumer failed to start (continuing)")
@@ -505,11 +508,11 @@ async def lifespan(app: FastAPI):
     if _nats_client is not None:
         await _nats_client.drain()
     if _session_cache is not None:
-        # Close the Redis connection pool backing the session cache on the
-        # gRPC loop (same loop where the Redis client was created).
+        # Close the Valkey connection pool backing the session cache on the
+        # gRPC loop (same loop where the Valkey client was created).
         loop = _grpc_server_module._grpc_loop
         future = asyncio.run_coroutine_threadsafe(
-            _session_cache._redis.aclose(), loop
+            _session_cache._valkey.aclose(), loop
         )
         try:
             future.result(timeout=5)
@@ -574,9 +577,9 @@ async def readyz():
     #
     # KB-SPLIT-P3C (issue-063, ADR §五-阶段3 / §一-1.3): gating semantics are
     # exactly db pool + outbox dispatcher + gRPC server. NATS / rag-engine /
-    # Milvus / MinIO are reported as dependency health but MUST NOT gate:
+    # Milvus / RustFS are reported as dependency health but MUST NOT gate:
     # their unavailability is designed degradation (NATS down → outbox backlog)
-    # or fast-fail (MinIO HeadObject → UNAVAILABLE), neither of which makes the
+    # or fast-fail (RustFS HeadObject → UNAVAILABLE), neither of which makes the
     # process unhealthy.
     ready = {
         "db": _db_pool is not None and not _db_pool._closed,
@@ -612,25 +615,25 @@ async def _probe_dependencies() -> dict[str, Any]:
         "healthy": _nats_client is not None and _nats_client.is_connected,
         "detail": "connected" if _nats_client is not None else "not configured",
     }
-    # Redis is reported as a TCP-reachable dependency so a Redis outage is
+    # Valkey is reported as a TCP-reachable dependency so a Valkey outage is
     # visible on /readyz even though _session_cache is a construction-time
-    # object (aioredis.from_url does not connect) and therefore does not
-    # reflect liveliness. Report-only: Redis down is in-design degradation
+    # object (valkey.asyncio.from_url does not connect) and therefore does not
+    # reflect liveliness. Report-only: Valkey down is in-design degradation
     # (Query falls back to DB-only, ADR §一-1.3), never gating.
-    parsed_redis = urllib.parse.urlsplit(settings.redis_url)
-    redis_addr = f"{parsed_redis.hostname or ''}:{parsed_redis.port or 6379}"
-    redis, rag_engine, milvus, minio = await asyncio.gather(
-        _probe_tcp(redis_addr),
+    parsed_valkey = urllib.parse.urlsplit(settings.valkey_url)
+    valkey_addr = f"{parsed_valkey.hostname or ''}:{parsed_valkey.port or 6379}"
+    valkey, rag_engine, milvus, rustfs = await asyncio.gather(
+        _probe_tcp(valkey_addr),
         _probe_tcp(settings.rag_engine_grpc_addr),
         _probe_tcp(settings.milvus_addr),
-        _probe_tcp(settings.minio_endpoint),
+        _probe_tcp(settings.rustfs_endpoint),
     )
     return {
         "nats": nats,
-        "redis": redis,
+        "valkey": valkey,
         "rag_engine": rag_engine,
         "milvus": milvus,
-        "minio": minio,
+        "rustfs": rustfs,
     }
 
 
@@ -682,7 +685,35 @@ async def metrics_endpoint():
     )
 
 
+def _configure_logging() -> None:
+    """Configure root logging so ``app.*`` loggers actually emit to stdout.
+
+    kb-service previously had **no** logging configuration: the root logger
+    kept the stdlib default (level=WARNING, no handlers), so every
+    ``logger.info`` / ``logger.warning`` / ``logger.exception`` in
+    ``app.consumers.*`` / ``app.services.*`` was silently dropped and
+    ``kubectl logs`` showed only uvicorn's own lines. That made a stalled
+    parse pipeline impossible to diagnose from logs (no early-return branch
+    or swallowed exception was visible).
+
+    uvicorn's default ``log_config`` configures only the ``uvicorn*`` loggers
+    and sets ``disable_existing_loggers=False``, so configuring the root
+    logger here is sufficient for the whole app to log. ``LOG_LEVEL``
+    (default INFO) lets a deployment quiet or verbose it without a rebuild.
+    """
+    level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stdout,
+        force=True,
+    )
+
+
 def main():
+    # Configure logging before anything else so startup failures are visible.
+    _configure_logging()
     # uvicorn owns the event loop and runs the lifespan (startup + shutdown).
     # The gRPC server is started inside the lifespan on a background thread.
     uvicorn.run(app, host="0.0.0.0", port=8002, log_level="info")

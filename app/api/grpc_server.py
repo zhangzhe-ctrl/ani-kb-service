@@ -5,7 +5,7 @@ CreateKB / DeleteKB / DeleteDocument 自管向量：直连独立 Milvus
 （app/vector_store/，KB-SPLIT-P1G issue-056, ADR 0001 §D1），不再调用
 Core vector-stores API。上传链路为预签名直传 + CompleteDocumentUpload
 （KB-SPLIT-P1I issue-058, ADR 0001 §D1）；Query 负责 kb_messages 持久化
-+ Redis 会话缓存。
++ Valkey 会话缓存。
 """
 from __future__ import annotations
 
@@ -40,9 +40,9 @@ from app.repositories import permission as permission_repo
 from app.repositories.cursor import InvalidCursorError
 from app.core.config import settings
 from app.object_store import (
-    MinioObjectStore,
     ObjectNotFoundError,
     ObjectStoreError,
+    RustfsObjectStore,
     get_default_object_store,
 )
 from app.services.contracts import QueryResult
@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__)
 # "Future attached to a different loop" errors.
 #
 # Fix: a single dedicated event loop runs on a background thread. The pool,
-# Redis client, and all async work live on that loop. gRPC worker threads
+# Valkey client, and all async work live on that loop. gRPC worker threads
 # submit coroutines via run_coroutine_threadsafe and block on the result.
 _grpc_loop: asyncio.AbstractEventLoop | None = None
 _grpc_loop_thread: threading.Thread | None = None
@@ -160,7 +160,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         # abort with FAILED_PRECONDITION when pool is unset.
         self._pool = pool
         # session_cache_factory() -> SessionCache | None; injected for testing.
-        # Returns None when Redis is unavailable (Query degrades to DB-only).
+        # Returns None when Valkey is unavailable (Query degrades to DB-only).
         self._session_cache_factory = session_cache_factory or _default_session_cache
         # retrieve_service_factory(tenant_id) -> RetrieveService; injected for
         # testing. In production, constructed from settings in main.py.
@@ -173,10 +173,10 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         self._vector_store: MilvusVectorStore = (
             vector_store if vector_store is not None else get_default_vector_store()
         )
-        # D1 对象自管（issue-058）：kb 自有 MinIO bucket 的对象存储客户端
+        # D1 对象自管（issue-058）：kb 自有 RustFS bucket 的对象存储客户端
         # （预签名 PUT 签发 + HeadObject 校验）。生产为进程级单例（懒连接）；
         # 注入点供测试使用。
-        self._object_store: MinioObjectStore = (
+        self._object_store: RustfsObjectStore = (
             object_store if object_store is not None else get_default_object_store()
         )
         # inference_service_client_factory() -> InferenceServiceGRPCClient;
@@ -209,11 +209,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
 
         Degrades to ("", "") (rag-engine then uses its server-default endpoint
         and the caller keeps the original model name) when the model is empty,
-        no client is wired, or resolution fails. This BEST-EFFORT behaviour is
-        only for the non-Q&A chains: the CreateKB dimension probe (which must
-        not block KB creation) and the background document consumers. The
-        Q&A path (Query/Retrieve) instead uses
-        ``_resolve_required_runtime_endpoint`` which never silently falls back.
+        no client is wired, or resolution fails. This BEST-EFFORT behaviour now
+        only serves the CreateKB dimension probe (which must not block KB
+        creation). The Q&A path (Query/Retrieve) uses
+        ``_resolve_required_runtime_endpoint`` (never silently falls back), and
+        the background document consumers (parse/rebuild) fail their run on a
+        resolution failure — see ``app/consumers/runtime_endpoint.py``.
         A failure is logged at warning level with model + tenant so it is not
         silent. ``base_url`` is a runtime snapshot: it is re-resolved on every
         call, never cached.
@@ -884,7 +885,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         """GetDocumentUploadURL — kb 自有 bucket 预签名 PUT 签发（#058, ADR §D1）。
 
         D1 对象自管（issue-058）：kb 不再经 Core objects 中转——直接对 kb
-        自有 bucket（settings.minio_bucket）签发预签名 PUT URL（对外视角
+        自有 bucket（settings.rustfs_bucket）签发预签名 PUT URL（对外视角
         publicEndpoint/NodePort，前端浏览器直传），key 规则
         ``{kb_id}/{doc_id}``（正本，无文件名后缀）。kb_documents 登记后移
         到 CompleteDocumentUpload（HeadObject 校验后写 pending 行），本端点
@@ -939,7 +940,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         # Failure audit doc.create (plan §6.3): NOT_FOUND / FAILED_PRECONDITION
         # are business failures recorded with the request intent; the KB row
         # exists on those paths, so the kb_audit_log.kb_id FK is satisfiable.
-        # ObjectStoreError (MinIO down / presign failure) is deliberately NOT
+        # ObjectStoreError (RustFS down / presign failure) is deliberately NOT
         # audited (not a business rule rejection) — same treatment as the
         # Core-down UNAVAILABLE path it replaces.
         actor = _actor_user_id(context)
@@ -977,7 +978,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             except ObjectStoreError as e:
                 metrics.inc_presign("presign_put", False)
                 context.abort(
-                    grpc.StatusCode.UNAVAILABLE, f"MinIO presign failed: {e}"
+                    grpc.StatusCode.UNAVAILABLE, f"RustFS presign failed: {e}"
                 )
                 return
         except Exception:
@@ -1016,7 +1017,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         图片产物取用（前端契约不变：对外只感知 Gateway）：Gateway 把
         ``GET /knowledge-bases/{kb_id}/objects?object_id=`` 转发到本 RPC，
         kb 签发**对外视角**（NodePort）预签名 GET URL 后原样回传；调用方
-        （前端浏览器）凭 URL 直连 MinIO 取字节，**Gateway 与 kb 都不
+        （前端浏览器）凭 URL 直连 RustFS 取字节，**Gateway 与 kb 都不
         中转载荷**。签发的 key 由 object_id 解析而来，object_id 语义与
         markdown 占位 ``[图片: caption](object_id)`` 中的字面一致：
         ``{bucket}/{key}``（bucket 为 kb 自有 bucket，key 形如
@@ -1092,7 +1093,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         except ObjectStoreError as e:
             metrics.inc_presign("presign_get", False)
             context.abort(
-                grpc.StatusCode.UNAVAILABLE, f"MinIO presign failed: {e}"
+                grpc.StatusCode.UNAVAILABLE, f"RustFS presign failed: {e}"
             )
             return
         return kb_pb.GetObjectURLResponse(
@@ -1109,7 +1110,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         """CompleteDocumentUpload — HeadObject 校验 + 登记 + 解析触发（#058, ADR §D1）。
 
         D1 上传三步流的第三步：① GetDocumentUploadURL 签发（本文件）→
-        ② 前端直传 MinIO → ③ 本端点。结构上是原子 outbox 事务
+        ② 前端直传 RustFS → ③ 本端点。结构上是原子 outbox 事务
         （同 _reparse_document），两处关键差异：
 
         - 前置 HeadObject 校验：kb_documents 登记前先 stat_object 内网
@@ -1188,7 +1189,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             # 1. HeadObject 校验（内网视角 stat）——登记的前置门槛。
             #    对象不存在 → FAILED_PRECONDITION（业务拒绝：客户端流程
             #    违约——未直传就调 complete，审计 doc.create 意图）；
-            #    MinIO 网络失败 → UNAVAILABLE（基础设施故障，不进
+            #    RustFS 网络失败 → UNAVAILABLE（基础设施故障，不进
             #    failure audit，同 presign 端点处理）。
             try:
                 stat = await self._object_store.stat_object(key=storage_path)
@@ -1201,7 +1202,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 return  # unreachable; for type checkers
             except ObjectStoreError as e:
                 context.abort(
-                    grpc.StatusCode.UNAVAILABLE, f"MinIO HeadObject failed: {e}"
+                    grpc.StatusCode.UNAVAILABLE, f"RustFS HeadObject failed: {e}"
                 )
                 return
             file_size_bytes = int(stat.get("size") or 0)
@@ -1425,7 +1426,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             # failure audit doc.create (plan §6.3): business rejections
             # (HeadObject empty object, KB missing/rebuilding) are recorded;
             # INVALID_ARGUMENT aborts above, before this try block;
-            # UNAVAILABLE (MinIO down) is not an audited code.
+            # UNAVAILABLE (RustFS down) is not an audited code.
             metrics.inc_presign("complete", False)
             info = _audit_failure_info(context)
             if info is not None:
@@ -1646,15 +1647,15 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         return _run_async(self._query(request, context))
 
     async def _query(self, request, context) -> kb_pb.QueryResponse:
-        """Query — kb_messages persistence + Redis session cache (SPEC §6.1, US-010).
+        """Query — kb_messages persistence + Valkey session cache (SPEC §6.1, US-010).
 
         1. validate idempotency_key
         2. resolve session_id (empty → new UUID)
         3. INSERT kb_messages(role='user', content=question)
-        4. Redis: RPUSH user_msg; EXPIRE 24h; LTRIM 20
+        4. Valkey: RPUSH user_msg; EXPIRE 24h; LTRIM 20
         5. call rag-engine Query (gRPC-intent client)
         6. INSERT kb_messages(role='assistant', content=answer, sources)
-        7. Redis: RPUSH assistant_msg; LTRIM 20
+        7. Valkey: RPUSH assistant_msg; LTRIM 20
         8. return QueryResponse
         """
         if not request.idempotency_key:
@@ -1718,7 +1719,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             ),
         }
 
-        # 3-4. persist user message + Redis cache (best-effort).
+        # 3-4. persist user message + Valkey cache (best-effort).
         # create_session + insert_message(user) run in a single transaction so
         # a partial user-message write can't survive a crash mid-RPC (SPEC §6.1).
         if self._pool is not None:
@@ -1793,7 +1794,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         input_tokens = result.input_tokens
         output_tokens = result.output_tokens
 
-        # 6-7. persist assistant message + Redis cache (best-effort).
+        # 6-7. persist assistant message + Valkey cache (best-effort).
         await self._persist_assistant(
             tenant_id=tenant_id, session_id=session_id,
             answer=answer, sources=sources,
@@ -1986,7 +1987,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             ),
         }
 
-        # 3-4. persist user message + Redis cache (mirror Query).
+        # 3-4. persist user message + Valkey cache (mirror Query).
         if self._pool is not None:
             async with self._pool.acquire() as conn:
                 async with conn.transaction():
@@ -2152,7 +2153,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                     )
                 )
 
-        # 9. Persist assistant message + Redis cache (mirror Query).
+        # 9. Persist assistant message + Valkey cache (mirror Query).
         await self._persist_assistant(
             tenant_id=tenant_id, session_id=session_id,
             answer=answer, sources=final_sources,
@@ -2179,7 +2180,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         answer: str, sources: list[dict[str, Any]],
         input_tokens: int, output_tokens: int, cache: Any,
     ) -> None:
-        """Persist assistant message to DB + Redis (shared by Query and Retrieve)."""
+        """Persist assistant message to DB + Valkey (shared by Query and Retrieve)."""
         if self._pool is not None:
             async with self._pool.acquire() as conn:
                 await message_repo.insert_message(
@@ -2257,7 +2258,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         question and the operation history showed nothing at all. Both
         gaps are filled here (never raising):
           - a role='assistant' error placeholder message in kb_messages +
-            Redis — the session detail shows WHY there is no answer and
+            Valkey — the session detail shows WHY there is no answer and
             the multi-turn history stays complete;
           - a ``kb.query`` audit row with error_code ``QA_FAILED`` + the
             error text (operation-history visibility, mirrors the parse
@@ -2384,12 +2385,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
     ) -> list[dict[str, str]]:
         """Load chat history for the current session (Plan step 8A).
 
-        Priority: Redis cache (``LRANGE key -limit -1`` → most recent N in
+        Priority: Valkey cache (``LRANGE key -limit -1`` → most recent N in
         chronological order, matching legacy ChatMemoryBuffer token_limit
         behavior) → fallback to DB ``list_session_messages`` (oldest N).
 
-        The current-turn user message was already persisted to Redis (step
-        3-4 of ``_query``) BEFORE this call, so the Redis history INCLUDES
+        The current-turn user message was already persisted to Valkey (step
+        3-4 of ``_query``) BEFORE this call, so the Valkey history INCLUDES
         the current-turn user. The Generate RPC appends ``question`` as the
         final USER message, so the current-turn user appears twice — this
         matches the legacy ContextChatEngine behavior and is intentional.
@@ -2397,7 +2398,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         Returns a list of ``{role, content}`` dicts in chronological order
         (oldest-first), ready to pass as ``history`` to Generate RPC.
         """
-        # 1. Try Redis first (most recent N, chronological order).
+        # 1. Try Valkey first (most recent N, chronological order).
         if cache is not None:
             msgs = await cache.list_recent_messages(
                 session_id=session_id, limit=limit
@@ -2720,7 +2721,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         after_state={"session_id": request.session_id, "deleted": True},
                     )
 
-        # Best-effort Redis DEL after the DB transaction commits (SPEC §5.1 #18
+        # Best-effort Valkey DEL after the DB transaction commits (SPEC §5.1 #18
         # step 4): on failure the 24h TTL expires the stale entries anyway.
         cache = None
         try:
@@ -4164,26 +4165,26 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
 
 
 def _default_session_cache() -> Any:
-    """Build a SessionCache from app settings, or None if Redis is unavailable.
+    """Build a SessionCache from app settings, or None if Valkey is unavailable.
 
     In production main.py builds the cache once at startup and injects it via
     session_cache_factory, so this default is only used by tests / skeleton
     mode / direct servicer construction without main.py. We construct a fresh
     instance per call (no module-global singleton) to preserve test isolation
     — a module-level cache would leak state across tests and block them from
-    mocking the factory. Query degrades to DB-only when Redis is down
+    mocking the factory. Query degrades to DB-only when Valkey is down
     (SPEC §7.3).
     """
     from app.core.config import settings
     from app.session.cache import SessionCache
 
     try:
-        import redis.asyncio as aioredis
+        import valkey.asyncio
 
-        client = aioredis.from_url(settings.redis_url, decode_responses=False)
-        return SessionCache(redis=client)
+        client = valkey.asyncio.from_url(settings.valkey_url, decode_responses=False)
+        return SessionCache(valkey=client)
     except Exception as e:  # noqa: BLE001 — best-effort cache wiring
-        logger.warning("Redis session cache unavailable (Query will be DB-only): %s", e)
+        logger.warning("Valkey session cache unavailable (Query will be DB-only): %s", e)
         return None
 
 
@@ -4257,7 +4258,7 @@ _default_inference_client_instance: Any = None
 
 
 def _kb_bucket_id(kb_id: str) -> str:
-    """Derive the MinIO bucket id for a KB.
+    """Derive the RustFS bucket id for a KB.
 
     Convention: a single shared kb-docs bucket per deployment. The Core
     object-store manages the bucket; kb-service just uses it.

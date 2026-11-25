@@ -73,7 +73,10 @@ from typing import Any
 
 # ── paths ────────────────────────────────────────────────────────────────────
 REPO = Path(__file__).resolve().parents[4]  # repo/
+KB_ROOT = Path(__file__).resolve().parents[2]  # ani-kb-service 仓库根
 KB_SVC = REPO / "services" / "kb-service"
+# RAG-SPLIT-P2A（#005）：rag-engine 已迁入本仓 `rag-engine/`，仓根相对。
+RAG_ENGINE = KB_ROOT / "rag-engine"
 GATEWAY_EXE = REPO / "bin" / "ani-gateway.exe"
 E2E_LOG = KB_SVC / "tests" / "e2e" / "e2e_kb_rebuild_result.log"
 
@@ -97,7 +100,7 @@ VLLM_API_KEY = "sk-YOp8k71BXjxBTeZniPPvQlbGgciH0CB9WOWXkmuCzjfIZ5L8"
 # Mode A embedding (rag-engine real re-parse through SiliconFlow)
 EMBEDDING_MODEL = "BAAI/bge-m3"
 EMBEDDING_API_BASE = "https://api.siliconflow.cn/v1"
-EMBEDDING_API_KEY = "sk-fdckgjrqrzfmjrscxkzuppxsfhijborgiwqjwbamdgcyitwc"
+EMBEDDING_API_KEY = os.environ.get("E2E_EMBEDDING_API_KEY", "")
 
 TENANT_ID = "00000000-0000-0000-0000-000000000002"
 OTHER_TENANT_ID = "00000000-0000-0000-0000-000000000003"
@@ -335,12 +338,11 @@ def start_kb_service():
 def start_rag_engine():
     # rag-engine has its OWN venv (openai/pymilvus/minio) — the kb-service
     # venv lacks the openai package and dies at startup on init_embedding_model.
-    rag_py = REPO / "ai" / "rag-engine" / ".venv" / "Scripts" / "python.exe"
+    rag_py = RAG_ENGINE / ".venv" / "Scripts" / "python.exe"
     if not rag_py.exists():
         log(f"FATAL: rag-engine venv python not found at {rag_py}")
         raise SystemExit(1)
-    _start([str(rag_py), "main.py"], _rag_engine_env(),
-           REPO / "ai" / "rag-engine", "rag-engine")
+    _start([str(rag_py), "main.py"], _rag_engine_env(), RAG_ENGINE, "rag-engine")
 
 
 # ── REST helpers ──────────────────────────────────────────────────────────────

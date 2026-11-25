@@ -1,0 +1,178 @@
+name: RAG Engine CI
+
+# RAG-SPLIT-P3（issue-007，ADR 0001 §二-R1/§三-1/阶段 3）：rag-engine 的独立构建与
+# 发布入口。本 workflow 只作用 `rag-engine/**`，与 kb-service-ci.yml 互不影响：
+#   - 门禁 job：Path 过滤 `rag-engine/**` 的 push / PR 触发，跑 rag 自带 Makefile
+#   - 镜像 job：tag `rag-v*.*.*` 触发（SemVer 强校验 + Trivy + Cosign），
+#     镜像 harbor.ani.internal/ani/rag-engine:MAJOR.MINOR.PATCH
+#   - kb 的发布 tag 是 `kb-v*`、本服务是 `rag-v*`，两条入口天然隔离
+#
+# 说明：GitHub Actions 的 path filter 不参与 tag push 的求值（tag 无文件差异），
+# 因此 `rag-v*.*.*` tag 推送能正常触发镜像 job；分支/PR 仍按 `rag-engine/**` 过滤。
+
+on:
+  push:
+    branches:
+      - "**"
+    paths:
+      - "rag-engine/**"
+      # proto pin 门禁的真源：validate_proto_pin.py 读 proto/rag/v1/rag.proto，
+      # 真源单独变更时必须重跑 rag 门禁，否则 pin 漂移会被漏掉。
+      - "proto/rag/v1/**"
+      - ".github/workflows/rag-engine-ci.yml"
+    tags:
+      - "rag-v*.*.*"
+  pull_request:
+    paths:
+      - "rag-engine/**"
+      - "proto/rag/v1/**"
+      - ".github/workflows/rag-engine-ci.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "rag-engine image tag (SemVer, e.g. 1.0.0)"
+        required: true
+
+# 最小权限：拉代码用默认 GITHUB_TOKEN 只读即可；镜像推送凭据走 secrets
+# （Harbor 账号），不依赖 GitHub OIDC / id-token。
+permissions:
+  contents: read
+
+env:
+  REGISTRY_HOST: harbor.ani.internal
+  REGISTRY: harbor.ani.internal/ani
+
+jobs:
+  gate:
+    name: Lint / Pin / Test gate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rag-engine
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: rag-engine/requirements.txt
+
+      - name: Install dependencies (pinned)
+        run: |
+          python -m pip install --upgrade pip
+          # 先按钉死清单安装运行时依赖：既验证 requirements 在 Linux/Py3.11 可解析，
+          # 也让门禁与镜像使用同一套依赖版本。
+          pip install --no-cache-dir -r requirements.txt
+          # 钉死门禁工具版本：门禁"全绿"结论对版本敏感，浮动版本会让上游发版
+          # 静默改变门禁行为（本地验证基线 ruff 0.16.2 / mypy 2.3.0 /
+          # pytest 8.4.2 / pytest-asyncio 0.26.0）。
+          pip install --no-cache-dir ruff==0.16.2 mypy==2.3.0 \
+            pytest==8.4.2 pytest-asyncio==0.26.0
+
+      # rag 自带 Makefile 门禁（自含，不依赖 kb 仓根 Makefile 与仓库根）：
+      # lint → compileall → validate-proto-pin → validate-dockerfile → test-python
+      - name: Run rag-engine gates
+        run: make test
+
+      - name: git diff --check (whitespace gate)
+        working-directory: .
+        run: git diff --check
+
+  build-image:
+    name: Build & push rag-engine image (SemVer)
+    runs-on: ubuntu-latest
+    needs: gate
+    # 仅在 SemVer tag 推送或手动派发时构建推送镜像；PR/分支只跑门禁。
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/rag-v')
+    steps:
+      - uses: actions/checkout@v4
+
+      # 不可把 event input / step output 直接内插进 run: 脚本（脚本注入风险：
+      # 输入里的 `"`/`$()` 会被 shell 求值）；统一经 env: 注入后按变量引用。
+      - name: Resolve SemVer tag
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_TAG"
+          else
+            VERSION="${REF_NAME#rag-v}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate SemVer format
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag must be SemVer MAJOR.MINOR.PATCH, got '$VERSION'"
+            exit 1
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Harbor
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY_HOST }}
+          username: ${{ secrets.HARBOR_USER }}
+          password: ${{ secrets.HARBOR_PASSWORD }}
+
+      # 构建上下文 = rag-engine/ 自身（Dockerfile `COPY . .` 零改动），
+      # rag-engine/.dockerignore 已排除 .venv/缓存/.git/.env*/tests。
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: rag-engine
+          file: rag-engine/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/rag-engine:${{ steps.version.outputs.version }}
+            ${{ env.REGISTRY }}/rag-engine:latest
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/rag-engine:buildcache
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/rag-engine:buildcache,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Scan image (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/rag-engine@${{ steps.build.outputs.digest }}
+          format: table
+          exit-code: "1"
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign image (Cosign)
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          cosign sign --key env://COSIGN_PRIVATE_KEY \
+            ${{ env.REGISTRY }}/rag-engine@${{ steps.build.outputs.digest }}
+
+      - name: Record digest evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${{ env.REGISTRY }}/rag-engine@${{ steps.build.outputs.digest }}" \
+            > "$RUNNER_TEMP/rag-engine.digest.txt"
+
+      - name: Upload digest evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: rag-engine-image-digest
+          path: ${{ runner.temp }}/rag-engine.digest.txt
+          if-no-files-found: error
+          retention-days: 30

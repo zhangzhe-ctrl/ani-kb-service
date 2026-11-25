@@ -7,7 +7,7 @@ Covers SPEC §9.1 B2:
 - list_session_messages_paged: composite keyset (created_at ASC, id ASC tie-break)
 - delete_session: single transaction, messages first then session with kb_id
 - list_citation_messages_paged: assistant + source_chunks non-null/non-'null', JOIN kb_sessions
-- SessionCache.delete_session: best-effort Redis DEL
+- SessionCache.delete_session: best-effort Valkey DEL
 - servicer: validation, 404 gates, idempotent delete, citations expansion
   (uuid5 determinism, highest score per (message, doc), malformed JSON skip)
 
@@ -396,23 +396,23 @@ async def test_list_citation_messages_paged_cursor():
 # ── SessionCache.delete_session ──────────────────────────────────────────────
 
 
-async def test_session_cache_delete_session_calls_redis_del():
-    """delete_session issues a Redis DEL on the session key."""
-    redis = AsyncMock()
-    redis.delete = AsyncMock(return_value=1)
-    cache = SessionCache(redis=redis)
+async def test_session_cache_delete_session_calls_valkey_del():
+    """delete_session issues a Valkey DEL on the session key."""
+    valkey = AsyncMock()
+    valkey.delete = AsyncMock(return_value=1)
+    cache = SessionCache(valkey=valkey)
     await cache.delete_session(session_id=SESSION_ID)
-    redis.delete.assert_awaited_once()
-    key = redis.delete.await_args.args[0]
+    valkey.delete.assert_awaited_once()
+    key = valkey.delete.await_args.args[0]
     assert SESSION_ID in key  # key derived from the session id
 
 
 async def test_session_cache_delete_session_best_effort():
-    """A Redis failure is swallowed (logged) — the 24h TTL expires the stale
+    """A Valkey failure is swallowed (logged) — the 24h TTL expires the stale
     key anyway; the RPC must not surface an error."""
-    redis = AsyncMock()
-    redis.delete = AsyncMock(side_effect=RuntimeError("redis down"))
-    cache = SessionCache(redis=redis)
+    valkey = AsyncMock()
+    valkey.delete = AsyncMock(side_effect=RuntimeError("valkey down"))
+    cache = SessionCache(valkey=valkey)
     # Must not raise.
     await cache.delete_session(session_id=SESSION_ID)
 
@@ -473,9 +473,9 @@ def _make_citations_servicer(citation_rows):
             yield conn
 
     # session_cache_factory that raises → exercises the best-effort path
-    # without needing Redis (delete_session must still return Empty).
+    # without needing Valkey (delete_session must still return Empty).
     def _cache_factory():
-        raise RuntimeError("redis unavailable")
+        raise RuntimeError("valkey unavailable")
 
     servicer = KBServiceServicer(pool=_Pool(), session_cache_factory=_cache_factory)
     return servicer, kb_pb
@@ -760,7 +760,7 @@ async def test_delete_session_kb_missing_404_but_session_missing_204():
 
 
 async def test_delete_session_calls_cache_delete_after_commit():
-    """After the DB transaction commits, the best-effort Redis DEL runs. A
+    """After the DB transaction commits, the best-effort Valkey DEL runs. A
     factory that raises must NOT fail the RPC (best-effort)."""
     from app.api.grpc_server import KBServiceServicer
     from app.generated.kb.v1 import kb_service_pb2 as kb_pb

@@ -86,7 +86,7 @@ NO_RESULT_GATE = Counter(
 )
 
 # --- 5. Degradation events --------------------------------------------------
-# Designed-degradation transitions (NATS down → outbox backlog; Redis down →
+# Designed-degradation transitions (NATS down → outbox backlog; Valkey down →
 # session DB-only; JetStream publish fallback to core publish). ``component``
 # is a bounded enum; ``reason`` is a bounded enum.
 DEGRADATION = Counter(

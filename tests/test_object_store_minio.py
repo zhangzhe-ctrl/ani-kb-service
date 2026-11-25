@@ -1,6 +1,6 @@
-"""Tests for the D1 kb-owned-MinIO client (issue-058, ADR §D1).
+"""Tests for the D1 kb-owned-RustFS client (issue-058, ADR §D1).
 
-Verifies MinioObjectStore against a fake minio SDK client (no real MinIO):
+Verifies RustfsObjectStore against a fake minio SDK client (no real RustFS):
 
 - presigned_put_object: public/NodePort view client is used (NOT the
   internal one — dual-view contract, ADR §一-1.6), TTL from settings /
@@ -15,10 +15,9 @@ Verifies MinioObjectStore against a fake minio SDK client (no real MinIO):
   ObjectStoreError (infrastructure failure).
 - Error wrapping: presign failures surface as ObjectStoreError with
   bucket/key in the message; the cause is chained.
-- normalize_minio_endpoint: scheme stripped, bare host:port passthrough.
+- normalize_rustfs_endpoint: scheme stripped, bare host:port passthrough.
 - Lazy client: construction performs no IO (minio.Minio not imported /
-  constructed); injected clients bypass creation entirely.
-"""
+  constructed); injected clients bypass creation entirely."""
 import asyncio
 import os
 import sys
@@ -31,11 +30,11 @@ sys.path.insert(0, _SERVICE_ROOT)
 sys.path.insert(0, os.path.join(_SERVICE_ROOT, "app", "generated"))
 
 from app.object_store import (
-    MinioObjectStore,
+    RustfsObjectStore,
     ObjectNotFoundError,
     ObjectStoreError,
 )
-from app.object_store.minio_client import normalize_minio_endpoint
+from app.object_store.rustfs_client import normalize_rustfs_endpoint
 from minio.error import S3Error as _RealS3Error
 
 
@@ -64,7 +63,7 @@ class _FakeStat:
 
 
 class _FakeMinioClient:
-    """Recording fake of the minio SDK surface MinioObjectStore uses."""
+    """Recording fake of the minio SDK surface RustfsObjectStore uses."""
 
     def __init__(self, *, stat=None, stat_exc=None, presign_exc=None,
                  put_exc=None, remove_exc=None, list_exc=None, objects=None):
@@ -122,22 +121,22 @@ class _FakeObject:
 
 
 def _make_store(client=None, public_client=None, **over):
-    return MinioObjectStore(
+    return RustfsObjectStore(
         bucket=BUCKET, client=client, public_client=public_client, **over
     )
 
 
-# ── normalize_minio_endpoint ──────────────────────────────────────────────────
+# ── normalize_rustfs_endpoint ──────────────────────────────────────────────────
 
 
 def test_normalize_endpoint_strips_scheme():
-    assert normalize_minio_endpoint("http://localhost:9000") == "localhost:9000"
-    assert normalize_minio_endpoint("https://10.10.1.66:31950") == "10.10.1.66:31950"
+    assert normalize_rustfs_endpoint("http://localhost:9000") == "localhost:9000"
+    assert normalize_rustfs_endpoint("https://10.10.1.66:31950") == "10.10.1.66:31950"
 
 
 def test_normalize_endpoint_bare_passthrough():
-    assert normalize_minio_endpoint("localhost:9000") == "localhost:9000"
-    assert normalize_minio_endpoint(" 10.10.1.66:31950 ") == "10.10.1.66:31950"
+    assert normalize_rustfs_endpoint("localhost:9000") == "localhost:9000"
+    assert normalize_rustfs_endpoint(" 10.10.1.66:31950 ") == "10.10.1.66:31950"
 
 
 # ── presigned_put_object ──────────────────────────────────────────────────────
@@ -171,7 +170,7 @@ async def test_presign_ttl_override_beats_constructor_default():
 
 @pytest.mark.asyncio
 async def test_presign_rejects_non_positive_ttl_locally():
-    """ttl<=0 is a config error — rejected before any MinIO round trip."""
+    """ttl<=0 is a config error — rejected before any RustFS round trip."""
     public = _FakeMinioClient()
     store = _make_store(public_client=public, presign_ttl_seconds=0)
 
@@ -292,7 +291,7 @@ async def test_put_object_streams_bytes_via_internal_client(monkeypatch):
         seen_threads.append(fn)
         return await real_to_thread(fn, *args, **kwargs)
 
-    monkeypatch.setattr("app.object_store.minio_client.asyncio.to_thread", _spy)
+    monkeypatch.setattr("app.object_store.rustfs_client.asyncio.to_thread", _spy)
 
     await store.put_object(key=KEY, content=b"PNGDATA",
                            content_type="image/png")
@@ -474,7 +473,7 @@ def test_injected_clients_bypass_creation(monkeypatch):
     import minio as _minio_module
     monkeypatch.setattr(_minio_module, "Minio", _boom)
 
-    store = MinioObjectStore(
+    store = RustfsObjectStore(
         bucket=BUCKET,
         client=_FakeMinioClient(),
         public_client=_FakeMinioClient(),
@@ -486,7 +485,7 @@ def test_injected_clients_bypass_creation(monkeypatch):
 def test_public_endpoint_falls_back_to_internal_when_empty():
     """public_endpoint empty (the default) → falls back to the internal
     endpoint — single-node / dev deployments where both views coincide."""
-    store = MinioObjectStore(
+    store = RustfsObjectStore(
         endpoint="localhost:9000", public_endpoint="", bucket=BUCKET
     )
     assert store._public_endpoint == "localhost:9000"

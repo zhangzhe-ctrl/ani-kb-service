@@ -262,7 +262,7 @@ class TestNoResultAnswer:
 class TestMultiTurnHistory:
     """Multi-turn: history includes current-turn user + question appended.
 
-    The caller persists user to Redis BEFORE calling the orchestrator, so
+    The caller persists user to Valkey BEFORE calling the orchestrator, so
     history includes the current-turn user. Generate RPC appends question
     as the final USER message, so the current-turn user appears twice —
     this matches the legacy ContextChatEngine behavior.
@@ -300,7 +300,7 @@ class TestMultiTurnHistory:
     async def test_current_turn_user_appears_twice(self):
         """Current-turn user appears twice: once in history, once as question.
 
-        Legacy behavior: kb-service appends user to Redis, then calls
+        Legacy behavior: kb-service appends user to Valkey, then calls
         rag-engine with the full history. rag-engine's ContextChatEngine
         appends {query_str} as the final USER message. So the current-turn
         user content appears twice. This is intentional.
@@ -483,8 +483,8 @@ class TestQueryOrchestratorProtocol:
 class TestLoadHistory:
     """Test _load_history uses LRANGE key -limit -1 (most recent N, chronological)."""
 
-    async def test_load_history_from_redis_cache(self):
-        """_load_history reads from Redis cache.list_recent_messages first."""
+    async def test_load_history_from_valkey_cache(self):
+        """_load_history reads from Valkey cache.list_recent_messages first."""
         from app.api.grpc_server import KBServiceServicer
 
         cache_msgs = [
@@ -508,7 +508,7 @@ class TestLoadHistory:
         assert history[2] == {"role": "user", "content": "q2"}
 
     async def test_load_history_falls_back_to_db_when_cache_empty(self):
-        """_load_history falls back to DB when Redis cache returns empty."""
+        """_load_history falls back to DB when Valkey cache returns empty."""
         from app.api.grpc_server import KBServiceServicer
         from app.repositories import message as message_repo
 

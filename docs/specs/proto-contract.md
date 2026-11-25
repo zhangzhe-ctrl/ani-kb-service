@@ -19,22 +19,25 @@
 
 ## 2. 单一真源与 pin 约定
 
-kb-service 侧 proto 源是拆分事务的**单一真源**：
+kb-service 侧 proto 源是拆分事务的**单一真源**（RAG-SPLIT-P2A / issue-005 起路径按独立仓仓根书写）：
 
 ```
-services/kb-service/proto/kb/v1/kb_service.proto     # kb.v1（对上）
-services/kb-service/proto/common/v1/common.proto     # common.v1（对上）
-services/kb-service/proto/rag/v1/rag.proto           # rag.v1（对 rag-engine）
-services/kb-service/proto/inference/resolver/v1/inference_endpoint_resolver.proto  # inference.internal.v1（对 inference-service 内部直连）
+proto/kb/v1/kb_service.proto     # kb.v1（对上）
+proto/common/v1/common.proto     # common.v1（对上）
+proto/rag/v1/rag.proto           # rag.v1（对 rag-engine）
+proto/inference/resolver/v1/inference_endpoint_resolver.proto  # inference.internal.v1（对 inference-service 内部直连）
 ```
 
 对应镜像（必须与上表逐字节一致，由 `tests/test_proto_contract.py` 断言）：
 
-- `api/proto/kb/v1/kb_service.proto`、`api/proto/common/v1/common.proto`（Go 侧契约源）
-- `ai/rag-engine/app/grpc/rag.proto`（rag-engine 侧源）
-- `api/proto/inference/resolver/v1/inference_endpoint_resolver.proto`（Go 侧契约源；
-  文件目录跟随上游 Go 生成物路径 `resolver/v1`，proto 包名保持
-  `inference.internal.v1`，服务 `InferenceEndpointResolver`，wire 契约与包名一致）
+| 契约 | 镜像位置 | 检出形态 |
+|---|---|---|
+| `kb.v1`、`common.v1` | `api/proto/kb/v1/kb_service.proto`、`api/proto/common/v1/common.proto`（Go 侧契约源，位于 ANI monorepo） | 跨仓：镜像不在本仓库时该组 `pytest.skip` |
+| `rag.v1` | `rag-engine/app/grpc/rag.proto`（rag-engine 侧源，**同仓** `rag-engine/`） | 同仓：缺失即失败（RAG-SPLIT-P2A / issue-005） |
+| `inference.internal.v1` | `api/proto/inference/resolver/v1/inference_endpoint_resolver.proto`（Go 侧契约源，位于 ANI monorepo；文件目录跟随上游 Go 生成物路径 `resolver/v1`，proto 包名保持 `inference.internal.v1`，服务 `InferenceEndpointResolver`，wire 契约与包名一致） | 跨仓：镜像不在本仓库时该组 `pytest.skip` |
+
+> `_PIN` 中 `rag.v1` 镜像自 RAG-SPLIT-P2A 起为同仓相对路径（`<仓根>/rag-engine/app/grpc/rag.proto`），
+> 不再经 `_resolve_repo_root()` 解析并排 ANI 检出；剩余三组（kb/common/inference）保持跨仓 skip 语义。
 
 **pin = 两侧源 byte-identical（sha256 一致）**。任一侧修改必须同步另一侧，否则契约测试失败。
 同意变更流程：改 kb-service 侧源 → 同步镜像 → 重新生成生成物（§3）→ 双侧契约测试通过。
@@ -65,7 +68,7 @@ protobuf==7.35.1
 
 ### 3.2 生成命令
 
-在 `services/kb-service/` 目录下（`python` 为锁定版本的解释器，如服务 `.venv`）：
+在仓库根（独立仓 `ani-kb-service/`）目录下（`python` 为锁定版本的解释器，如服务 `.venv`）：
 
 ```bash
 # kb.v1 + common.v1 → app/generated/
@@ -177,7 +180,7 @@ kb-service 以 `(tenant_id, served_model_name)` 调用 inference-service 的内�
 - **不外发**：`base_url` 属集群内部地址，inference-service 对租户面
   （`InferenceService.invocation_url`）刻意不暴露；本 RPC 仅供服务间调用。
 - **契约来源**：kb-service 侧源
-  `services/kb-service/proto/inference/resolver/v1/inference_endpoint_resolver.proto` 与 Go 侧镜像
+  `proto/inference/resolver/v1/inference_endpoint_resolver.proto` 与 Go 侧镜像
   `api/proto/inference/resolver/v1/inference_endpoint_resolver.proto` 逐字节一致，由 §1/§2 的 pin 断言强制
   （proto 包名 `inference.internal.v1`，服务 `InferenceEndpointResolver`；上游 #196 起，
   旧 `inference.control.v1 ResolveInferenceServiceEndpoint` 临时兼容路径已从双侧移除）。

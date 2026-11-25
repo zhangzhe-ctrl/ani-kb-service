@@ -27,12 +27,14 @@ SCRIPTS := scripts
 
 # lint 规则子集：pyflakes 致命错误 + 语法错误（E9/F63/F7/F82）。
 # kb-service 存在大量预存 lint 债，门禁仅守编译/未定义名/未用导入等
-# 硬错误，保证流水线全绿且不引入噪声。protobuf 生成物与 e2e 排除。
+# 硬错误，保证流水线全绿且不引入噪声。protobuf 生成物与 e2e 排除；
+# RAG-SPLIT-P2A（#005）起 rag-engine 为同仓独立服务目录，自带
+# ruff.toml 与门禁，kb lint 作用域排除之（盘点 #14 防误扫）。
 RUFF_SELECT := E9,F63,F7,F82
 RUFF_IGNORE := E402
 RUFF_EXCLUDES := --exclude app/generated --exclude app/rag_engine/rag_pb2.py \
 	--exclude app/rag_engine/rag_pb2_grpc.py --exclude app/rag_engine/rag_pb2.pyi \
-	--exclude .venv --exclude tests/e2e
+	--exclude .venv --exclude tests/e2e --exclude rag-engine
 
 .PHONY: help test test-python lint lint-python \
         validate-architecture validate-sql-centralization validate-pg-init-consistency \

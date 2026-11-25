@@ -231,7 +231,7 @@ def _kb_service_env():
         "NATS_PARSE_SUBJECT": f"ani.tasks.kb.parse.kbcfg.{E2E_TAG}",
         "NATS_PARSE_SUBJECT_V2": f"ani.tasks.kb.parse.kbcfg.v2.{E2E_TAG}",
         "GRPC_PORT": "50053",
-        "REDIS_URL": f"redis://:ani_dev_password@{SRV}:30453/0",
+        "VALKEY_URL": f"redis://:ani_dev_password@{SRV}:30453/0",
         # parse consumer OFF: no doc upload in this flow; the outbox
         # dispatcher tolerates events queuing unpublished
         "KB_PARSE_CONSUMER_ENABLED": "false",

@@ -26,31 +26,47 @@ from .rls import set_tenant_context
 # common auxiliary/empty words that add no trigram signal to a pg_trgm match.
 # Mirrors rag-engine `_CJK_STOPWORDS` (retrieve_service.py) so the refactored
 # kb-service keyword_search matches rag-engine PgTrgmRetriever behavior.
-_CJK_STOPWORDS = frozenset(
-    "的了是在有和与及或而并且为把我你他她它我们他们一个不也和这那么"
-    "什么怎么怎么样如何哪些哪些什么原理提供支持包含需要要求请问请回答"
-    "跟和之间同时进行以及从而因此所以也可以能够应该更就得"
-)
+#
+# NOTE: this must be a tuple of WORDS, not a single string. ``frozenset("...")``
+# over a string yields individual characters, so a multi-char stop-word like
+# "什么" could never match a token (all tokens are len>=2) and the whole
+# stop-word list was dead code.
+_CJK_STOPWORDS = frozenset((
+    "的", "了", "是", "在", "有", "和", "与", "及", "或", "而", "并且", "为",
+    "把", "我", "你", "他", "她", "它", "我们", "他们", "一个", "不", "也",
+    "这", "那么", "什么", "怎么", "怎么样", "如何", "哪些", "原理", "提供",
+    "支持", "包含", "需要", "要求", "请问", "请", "回答", "跟", "之间",
+    "同时", "进行", "以及", "从而", "因此", "所以", "可以", "能够", "应该",
+    "更", "就", "得",
+))
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_ASCII_WORD_RE = re.compile(r"[0-9A-Za-z]")
 
 
 def _tokenize_cn_keywords(query: str) -> list[str]:
     """Chinese-tokenize a keyword query for pg_trgm matching.
 
-    Ported verbatim from rag-engine `retrieve_service._tokenize_cn_keywords`
-    (Plan §3.2 requires matching behavior). Tokens shorter than 2 CJK chars,
-    pure ASCII / non-CJK, and stop-words are dropped; duplicates removed
-    (order-preserving). Uses jieba.lcut with a punctuation-split fallback when
-    jieba is unavailable.
+    Ported from rag-engine `retrieve_service._tokenize_cn_keywords`
+    (Plan §3.2 requires matching behavior). Tokens shorter than 2 chars,
+    pure-punctuation tokens and stop-words are dropped; duplicates removed
+    (order-preserving). Uses jieba.lcut with a punctuation-split fallback
+    when jieba is unavailable.
+
+    ASCII terms (``rag-engine``, ``Milvus``, ``ANI`` …) are kept: technical
+    documents mix Latin acronyms into Chinese questions, and dropping them
+    left the query with only stop-word-level CJK tokens, so pg_trgm never
+    matched anything.
     """
     try:
         import jieba
 
         raw_tokens = jieba.lcut(query) if query else []
     except Exception:  # noqa: BLE001  (jieba import/init failure → fallback)
+        # Do not split on ASCII letters/digits — the fallback must keep the
+        # same ASCII terms as the jieba path.
         raw_tokens = re.split(
-            r"[，。？！、；：,\s（）()\[\]{}<>「」『』\"'|/\\\dA-Za-z]", query
+            r"[，。？！、；：,\s（）()\[\]{}<>「」『』\"'|/\\]", query
         )
     tokens: list[str] = []
     seen: set[str] = set()
@@ -60,8 +76,8 @@ def _tokenize_cn_keywords(query: str) -> list[str]:
             continue
         if t in _CJK_STOPWORDS:
             continue
-        # keep only tokens containing CJK ideographs
-        if not _CJK_RE.search(t):
+        # keep CJK tokens and ASCII alphanumeric terms; drop punctuation runs
+        if not (_CJK_RE.search(t) or _ASCII_WORD_RE.search(t)):
             continue
         if t in seen:
             continue

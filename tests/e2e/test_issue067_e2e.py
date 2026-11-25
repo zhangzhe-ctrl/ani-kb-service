@@ -895,11 +895,11 @@ def _step9_image_prefix_delete(kb_id: str) -> None:
 
 
 def _degrade_redis_probe_067(kb_id: str) -> None:
-    """AC①-1: Redis 挂 → 会话 DB-only；/readyz 仍 ok（session_cache 不门控）。"""
-    log("── AC①-1: Redis 挂 → 会话 DB-only + /readyz 语义 ──")
+    """AC①-1: Valkey 挂 → 会话 DB-only；/readyz 仍 ok（session_cache 不门控）。"""
+    log("── AC①-1: Valkey 挂 → 会话 DB-only + /readyz 语义 ──")
     _kill_main_kb()  # 停主实例并等端口释放，防降级探针打到旧进程
     kb_env = m066._kb_service_env()
-    kb_env["REDIS_URL"] = "redis://127.0.0.1:1/0"  # 不可达 → cache=None
+    kb_env["VALKEY_URL"] = "redis://127.0.0.1:1/0"  # 不可达 → cache=None
     kb_env["GRPC_PORT"] = "50053"
     p = m066._start([sys.executable, "main.py"], kb_env, m066.KB_SVC,
                     "kb-service-noredis")
@@ -957,9 +957,9 @@ def _degrade_redis_probe_067(kb_id: str) -> None:
         deg = (m066._extract_metric(raw_metrics, "kb_degradation_total")
                if raw_metrics else [])
         session_deg = [d for d in deg
-                       if "session_cache" in d and "redis_unavailable" in d]
-        check("AC①-1 Redis 挂 → "
-              "kb_degradation_total{session_cache,redis_unavailable}>0",
+                       if "session_cache" in d and "valkey_unavailable" in d]
+        check("AC①-1 Valkey 挂 → "
+              "kb_degradation_total{session_cache,valkey_unavailable}>0",
               bool(session_deg), f"samples={session_deg[:2]}",
               layer="真实依赖级")
     finally:

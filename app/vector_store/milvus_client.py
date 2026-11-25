@@ -193,9 +193,31 @@ class MilvusVectorStore:
             raise VectorStoreError(f"drop collection {name} failed: {exc}") from exc
 
     async def recreate_collection(self, *, name: str, dim: int, metric: str = "COSINE") -> None:
-        """rebuild：先删后建（schema 维度随当前 embedding 模型重建）。"""
+        """rebuild：先删后建（schema 维度随当前 embedding 模型重建）。
+
+        Milvus 的 drop 元数据删除是异步落定的：紧随其后的同名 create 可能
+        被"仍在执行中的 drop"回收（表现为 create 返回成功，但 collection
+        随后消失、insert 报 can't find collection）。因此 drop 后轮询等待
+        collection 消失再 create，create 后轮询确认已持久化。
+        """
         await self.drop_collection(name=name)
+        client = self._get_client()
+        for _ in range(50):
+            try:
+                if not await client.has_collection(name):
+                    break
+            except Exception:  # noqa: BLE001 — drop 落定期间 describe 可能报错
+                pass
+            await asyncio.sleep(0.2)
         await self.create_collection(name=name, dim=dim, metric=metric)
+        for _ in range(50):
+            try:
+                if await client.has_collection(name):
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            await asyncio.sleep(0.2)
+        raise VectorStoreError(f"create collection {name} did not persist after recreate")
 
     # ── 数据面（insert / search / delete，输入输出形状对齐 Core API）────────
 

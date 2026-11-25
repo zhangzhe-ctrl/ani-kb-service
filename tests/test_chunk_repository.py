@@ -217,13 +217,14 @@ async def test_delete_chunks_by_doc_handles_non_numeric_result():
 async def test_keyword_search_uses_jieba_tokenize_and_coverage_normalization():
     """score = min(1.0, n_hits / n_tokens); SQL uses `content % $i` + coalesce(similarity).
 
-    _tokenize_cn_keywords keeps only CJK tokens (len>=2, non-stopword), so we
-    inject a fake jieba.lcut returning mixed tokens and assert the non-CJK /
-    short / stopword tokens are dropped before reaching the SQL.
+    _tokenize_cn_keywords keeps CJK tokens and ASCII alphanumeric terms
+    (len>=2, non-stopword), so we inject a fake jieba.lcut returning mixed
+    tokens and assert the short / stopword / punctuation tokens are dropped
+    before reaching the SQL.
     """
     import types
     import sys as _sys
-    # lcut returns: a CJK token, an ASCII token (dropped), a 1-char token
+    # lcut returns: a CJK token, an ASCII token (kept), a 1-char token
     # (dropped), a stopword (dropped), and a second CJK token.
     fake_jieba = types.SimpleNamespace(lcut=lambda q: ["知识库", "abc", "的", "检", "检索"])
     _sys.modules["jieba"] = fake_jieba
@@ -243,23 +244,24 @@ async def test_keyword_search_uses_jieba_tokenize_and_coverage_normalization():
         conn, tenant_id=TENANT_ID, kb_id=KB_ID, query="知识库检索", limit=5
     )
 
-    # Only "知识库" and "检索" survive the CJK/length/stopword filters → 2 tokens.
+    # "知识库", "abc" and "检索" survive → 3 tokens.
     sql, args = conn.fetch_calls[0]
-    assert sql.count("content % $") == 2
+    assert sql.count("content % $") == 3
     assert " OR " in sql
     assert "coalesce(similarity(content, $1), 0)" in sql
     assert "n_hits" in sql
     assert "sum_sim" in sql
     assert "chunk_type = 'child'" in sql
-    # args: [tok1, tok2, kb_uuid, tenant_uuid, limit]
+    # args: [tok1, tok2, tok3, kb_uuid, tenant_uuid, limit]
     assert args[0] == "知识库"
-    assert args[1] == "检索"
-    assert args[2] == uuid.UUID(KB_ID)
-    assert args[3] == uuid.UUID(TENANT_ID)
-    assert args[4] == 5
-    # Coverage normalization: n_tokens=2.
-    assert out[0]["score"] == 1.0  # 2/2
-    assert out[1]["score"] == 0.5  # 1/2
+    assert args[1] == "abc"
+    assert args[2] == "检索"
+    assert args[3] == uuid.UUID(KB_ID)
+    assert args[4] == uuid.UUID(TENANT_ID)
+    assert args[5] == 5
+    # Coverage normalization: n_tokens=3.
+    assert out[0]["score"] == pytest.approx(2 / 3)
+    assert out[1]["score"] == pytest.approx(1 / 3)
     assert out[0]["chunk_id"] == "c1"
 
 
@@ -279,11 +281,11 @@ async def test_keyword_search_empty_query_returns_empty():
 
 
 @pytest.mark.asyncio
-async def test_keyword_search_drops_non_cjk_and_short_and_stopword_tokens():
-    """_tokenize_cn_keywords filters non-CJK, len<2, and stopword tokens."""
+async def test_keyword_search_drops_short_and_stopword_tokens():
+    """_tokenize_cn_keywords filters len<2 and stopword tokens (ASCII kept)."""
     import types
     import sys as _sys
-    # All tokens are dropped → no SQL issued.
+    # All tokens are dropped (len<2 / stopword) → no SQL issued.
     fake_jieba = types.SimpleNamespace(lcut=lambda q: ["a", "的", "x"])
     _sys.modules["jieba"] = fake_jieba
 
@@ -293,6 +295,34 @@ async def test_keyword_search_drops_non_cjk_and_short_and_stopword_tokens():
     )
     assert out == []
     assert conn.fetch_calls == []
+
+
+def test_keyword_search_keeps_ascii_terms():
+    """ASCII technical terms (rag-engine / Milvus / ANI) must reach the SQL.
+
+    Regression: the tokenizer used to drop every pure-ASCII token, so a
+    question like "rag-engine 的定位是什么？" degraded to stop-word-level CJK
+    tokens and pg_trgm matched nothing.
+    """
+    import types
+    import sys as _sys
+    fake_jieba = types.SimpleNamespace(
+        lcut=lambda q: ["rag-engine", " ", "的", "定位", "是", "什么", "？"]
+    )
+    _sys.modules["jieba"] = fake_jieba
+
+    tokens = chunk_repo._tokenize_cn_keywords("rag-engine 的定位是什么？")
+    assert "rag-engine" in tokens
+    assert "定位" in tokens
+    assert " " not in tokens
+    assert "的" not in tokens  # 1-char token dropped
+    assert "？" not in tokens  # punctuation dropped
+
+    fake_jieba = types.SimpleNamespace(lcut=lambda q: ["Milvus", " ", "用于", "什么"])
+    _sys.modules["jieba"] = fake_jieba
+    tokens = chunk_repo._tokenize_cn_keywords("Milvus 用于什么")
+    assert tokens[0] == "Milvus"
+    assert "用于" in tokens
 
 
 @pytest.mark.asyncio

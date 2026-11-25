@@ -47,12 +47,17 @@ class RagEngineGRPCClient:
         addr: str = "localhost:50052",
         *,
         channel: grpc.aio.Channel | None = None,
-        timeout: float = 120.0,
+        timeout: float = 240.0,
     ) -> None:
         self._addr = addr
         self._channel = channel  # may be None — created lazily in _ensure_channel
         self._stub = None
-        # Per-RPC deadline (seconds). Matches the legacy REST client default.
+        # Per-RPC deadline (seconds). Must exceed rag-engine's server-side
+        # total generate budget (GENERATE_TOTAL_BUDGET_SECONDS = 110s) PLUS
+        # one in-flight LLM call (LLM_TIMEOUT_SECONDS = 120s), i.e. ≥ 230s,
+        # otherwise a slow round can be cut off after the server already
+        # committed its budget and the whole answer is lost to
+        # DEADLINE_EXCEEDED instead of returning the partial answer.
         # GenerateStream is excluded — streaming calls use no deadline so the
         # iterator can yield tokens for as long as the model generates.
         self._timeout = timeout
@@ -170,7 +175,7 @@ class RagEngineGRPCClient:
         """Call Generate RPC.
 
         ``history`` includes the current-turn user message (reproduces the
-        legacy behavior where kb-service appends user to Redis before calling
+        legacy behavior where kb-service appends user to Valkey before calling
         rag-engine). The Generate RPC appends ``question`` as the final USER
         message (reproduces the {query_str} template).
 

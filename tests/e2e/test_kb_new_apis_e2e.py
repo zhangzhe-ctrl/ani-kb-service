@@ -58,8 +58,10 @@ from typing import Any
 
 # ── paths ────────────────────────────────────────────────────────────────────
 REPO = Path(__file__).resolve().parents[4]  # repo/
+KB_ROOT = Path(__file__).resolve().parents[2]  # ani-kb-service 仓库根
 KB_SVC = REPO / "services" / "kb-service"
-RAG_ENGINE = REPO / "ai" / "rag-engine"
+# RAG-SPLIT-P2A（#005）：rag-engine 已迁入本仓 `rag-engine/`，仓根相对。
+RAG_ENGINE = KB_ROOT / "rag-engine"
 GATEWAY_EXE = REPO / "bin" / "ani-gateway.exe"
 E2E_LOG = KB_SVC / "tests" / "e2e" / "e2e_kb_new_apis_result.log"
 
@@ -79,11 +81,11 @@ REDIS_URL = f"redis://:ani_dev_password@{SRV}:30453/0"
 VLLM_MODEL = "Qwen3.8-27B-FP8"
 VLLM_API_BASE = "http://10.10.1.2:6080/v1"
 VLLM_API_KEY = "sk-YOp8k71BXjxBTeZniPPvQlbGgciH0CB9WOWXkmuCzjfIZ5R8"
-# interim embedding endpoints (10.10.20.197:8006, coreshub) are dead/invalid;
-# use the SiliconFlow OpenAI-compatible endpoint which serves BAAI/bge-m3
+# The interim embedding machines are decommissioned; use the SiliconFlow
+# OpenAI-compatible endpoint which serves BAAI/bge-m3 (override via env).
 EMBEDDING_MODEL = "BAAI/bge-m3"
 EMBEDDING_API_BASE = "https://api.siliconflow.cn/v1"
-EMBEDDING_API_KEY = "sk-fdckgjrqrzfmjrscxkzuppxsfhijborgiwqjwbamdgcyitwc"
+EMBEDDING_API_KEY = os.environ.get("E2E_EMBEDDING_API_KEY", "")
 
 TENANT_ID = "00000000-0000-0000-0000-000000000002"
 OTHER_TENANT_ID = "00000000-0000-0000-0000-000000000003"
