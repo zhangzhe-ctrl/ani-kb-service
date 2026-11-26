@@ -19,7 +19,7 @@
 | 组件 | 归属 | 现网地址（示例） | kb 配置项 |
 |---|---|---|---|
 | Milvus（向量库） | kb 自管（D1） | `10.10.1.66:31930`（NodePort，无鉴权） | `MILVUS_ADDR` / `MILVUS_TOKEN` / `MILVUS_TIMEOUT` |
-| RustFS（对象桶，S3 兼容） | kb 自管（D1） | `ani-rustfs-svc.ani-platform.svc.cluster.local:9000`（ClusterIP `10.96.221.78`；S3 :9000 / console :9001，**无 NodePort**） | `RUSTFS_ENDPOINT` / `RUSTFS_PUBLIC_ENDPOINT` / `RUSTFS_BUCKET` / `RUSTFS_PRESIGN_TTL_SECONDS`（旧名 `MINIO_*` 仍兼容） |
+| RustFS（对象桶，S3 兼容） | kb 自管（D1） | `ani-rustfs-svc.ani-platform:9000`（HTTPS S3 :9000 / console :9001；ClusterIP，**无 NodePort**；全称 DNS `ani-rustfs-svc.ani-platform.svc.cluster.local:9000` 等价） | `RUSTFS_ENDPOINT` / `RUSTFS_PUBLIC_ENDPOINT` / `RUSTFS_BUCKET` / `RUSTFS_PRESIGN_TTL_SECONDS`（旧名 `MINIO_*` 仍兼容） |
 | PostgreSQL | kb 专属实例 | 共享库 NodePort `30945`；kb 专属 `30946` | `DATABASE_URL` |
 | NATS JetStream | 共享（沿用 `ani.tasks.kb.*`） | `31062` | `NATS_URL` |
 | Valkey | 共享（会话缓存，redis 协议兼容） | `30453` | `VALKEY_URL`（旧名 `REDIS_URL` 仍兼容） |
@@ -122,10 +122,12 @@
     `{url, expires_seconds}`。
 - **非正值拒绝**：本地拒绝非正 TTL（`presigned_put_object`），避免签发
   无时效或已过期 URL。
-- **双视角 URL**：presign 走 `RUSTFS_PUBLIC_ENDPOINT`（NodePort 对外，
-  如 `10.10.1.66:30900`；现网 RustFS svc 暂无 NodePort，见 §0）；stat/HeadObject 走
-  `RUSTFS_ENDPOINT`（ClusterIP 对内）。
-  `RUSTFS_PUBLIC_ENDPOINT` 为空串时 fallback 内网视角（单节点/dev）。
+- **双视角 URL（统一签名前缀）**：文档上传 presign **统一按
+  `https://ani-rustfs-svc.ani-platform:9000` 地址前缀签名**——部署必配
+  `RUSTFS_PUBLIC_ENDPOINT=ani-rustfs-svc.ani-platform:9000` + `RUSTFS_SECURE=true`
+  （presign GET 对外视角同前缀）；stat/HeadObject 走 `RUSTFS_ENDPOINT`
+  （同址，集群内直连）。`RUSTFS_PUBLIC_ENDPOINT` 为空串时 fallback 内网
+  视角（仅限单节点/dev，部署环境不得依赖该 fallback）。
 - **时效与越权测试面**：过期 URL 拒绝、key 越权（bucket/key 前缀双闸）在
   阶段 4 隔离验证的 D1 专项中验收（ADR §五-阶段4）。
 
