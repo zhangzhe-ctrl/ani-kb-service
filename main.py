@@ -145,17 +145,15 @@ async def _build_nats_client():
     try:
         from nats import connect as nats_connect
 
-        # Bounded startup: nats-py defaults to allow_reconnect=True with
-        # max_reconnect_attempts=60 and reconnect_time_wait=2s, so an
-        # unreachable NATS_URL blocks connect() for ~120s *inside* the
-        # lifespan, delaying uvicorn from binding :8002 (and the gRPC server
-        # startup). Startup must not depend on NATS (ADR 0001 §一-1.3: NATS
-        # being down is an in-design degradation). We keep the default
-        # runtime reconnect semantics (so a live connection still recovers
-        # from a transient drop) and only cap the *initial* connect attempt:
-        # on timeout we cancel and return None → the outbox dispatcher is not
-        # started, events accumulate in kb_outbox_events, and are dispatched
-        # once the process is restarted with NATS reachable (SPEC §7.3).
+        # Bounded startup: nats-py retries the initial connect (60 attempts ×
+        # 2s by default), so an unreachable NATS_URL would block connect() for
+        # ~120s *inside* the lifespan, delaying uvicorn from binding :8002 (and
+        # the gRPC server startup). Startup must not depend on NATS (ADR 0001
+        # §一-1.3: NATS being down is an in-design degradation), so only the
+        # *initial* connect is capped by the wait_for() below: on timeout we
+        # cancel and return None → the outbox dispatcher is not started, events
+        # accumulate in kb_outbox_events, and are dispatched once the process
+        # is restarted with NATS reachable (SPEC §7.3).
         nc = await asyncio.wait_for(
             nats_connect(
                 settings.nats_url,
@@ -166,6 +164,19 @@ async def _build_nats_client():
                 # publish with no error and no reconnect.
                 ping_interval=30,
                 max_outstanding_pings=3,
+                # Never give up reconnecting (nats-py -1 = retry forever).
+                # The default budget is 60 attempts × 2s ≈ 120s; a NATS pod
+                # restart that outlasts it flips the client to CLOSED
+                # permanently, and every later publish raises
+                # ConnectionClosedError — the outbox dispatcher then never
+                # publishes again, so documents stay parse_status=pending
+                # forever (observed: NATS down 02:47–02:59 → 5 kb.parse
+                # events stuck). With an unbounded budget the client keeps
+                # retrying and nats-py re-subscribes the consumers
+                # automatically once the server is back, so the backlog
+                # drains on its own. The initial connect stays bounded by
+                # the wait_for() above.
+                max_reconnect_attempts=-1,
                 connect_timeout=2,
             ),
             timeout=_NATS_STARTUP_TIMEOUT_SECONDS,
@@ -506,7 +517,14 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — best-effort cleanup
             pass
     if _nats_client is not None:
-        await _nats_client.drain()
+        try:
+            # With max_reconnect_attempts=-1 the client may be mid-reconnect at
+            # shutdown; drain() raises ConnectionReconnectingError (and
+            # ConnectionClosedError if it is already closed) in that case.
+            # Shutdown must not fail on it — just drop the connection.
+            await _nats_client.drain()
+        except Exception:  # noqa: BLE001 — best-effort cleanup
+            pass
     if _session_cache is not None:
         # Close the Valkey connection pool backing the session cache on the
         # gRPC loop (same loop where the Valkey client was created).
