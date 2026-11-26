@@ -59,7 +59,7 @@ class Settings(BaseSettings):
         default="localhost:9000",                    # 内网/ClusterIP 视角（stat）
         validation_alias=AliasChoices("RUSTFS_ENDPOINT", "MINIO_ENDPOINT"),
     )
-    rustfs_public_endpoint: str = Field(             # NodePort 对外视角（presign）；空 = fallback 内网
+    rustfs_public_endpoint: str = Field(             # presign 签名前缀 host；部署统一 https://ani-rustfs-svc.ani-platform:9000；空 = fallback 内网（仅 dev）
         default="",
         validation_alias=AliasChoices("RUSTFS_PUBLIC_ENDPOINT", "MINIO_PUBLIC_ENDPOINT"),
     )

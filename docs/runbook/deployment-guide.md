@@ -72,9 +72,9 @@ DATABASE_URL: postgresql://ani_app_user:<密码>@postgresql.ani-platform.svc.clu
 RAG_ENGINE_GRPC_ADDR: rag-engine.ani-kb-lab.svc.cluster.local:50052
 MILVUS_ADDR: ani-milvus.ani-platform.svc.cluster.local:19530
 MILVUS_TIMEOUT: "10.0"
-RUSTFS_ENDPOINT: ani-rustfs-svc.ani-platform.svc.cluster.local:9000   # 旧名 MINIO_ENDPOINT 仍兼容
+RUSTFS_ENDPOINT: ani-rustfs-svc.ani-platform:9000                     # 旧名 MINIO_ENDPOINT 仍兼容
 RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY / RUSTFS_SECURE: "true" / RUSTFS_BUCKET: ani-kb-docs   # 旧名 MINIO_* 仍兼容
-RUSTFS_PUBLIC_ENDPOINT: <对外可达 host:port>        # 见注意事项 ③（旧名 MINIO_PUBLIC_ENDPOINT 仍兼容）
+RUSTFS_PUBLIC_ENDPOINT: ani-rustfs-svc.ani-platform:9000   # 文档上传签名统一前缀 https://ani-rustfs-svc.ani-platform:9000（旧名 MINIO_PUBLIC_ENDPOINT 仍兼容）
 INFERENCE_SERVICE_GRPC_ADDR: p4-resolver-stub.ani-kb-lab.svc.cluster.local:9104
 SSL_CERT_FILE: /etc/ani-ca/ca.crt                   # 挂载自签 CA（rustfs/milvus HTTPS）
 NATS_URL: nats://<token>@nats.ani-platform.svc.cluster.local:4222
@@ -112,14 +112,15 @@ SSL_CERT_FILE: /etc/ani-ca/ca.crt
    会把 KB 的 query / query/stream 路由掐断 → query 精确 10s 返回
    `KB_DEADLINE_EXCEEDED`、SSE 10s 无帧。修复在 `instance_timeout.go`：KB query
    给 190s 预算、query/stream SSE 用 `context.WithCancel`（镜像 kb-timeout-20261124+）。
-3. **RUSTFS_PUBLIC_ENDPOINT 必配（浏览器直传）**：预签名 URL 的 host 来自
-   `RUSTFS_ENDPOINT`（集群内 DNS，浏览器不可达）。必须给 kb-service 配
-   `RUSTFS_PUBLIC_ENDPOINT=<NodePort host:port>`，并给对象存储 svc 加对应 NodePort
-   （注意：旧集群 10.10.1.66 的 RustFS svc `ani-rustfs-svc.ani-platform.svc.cluster.local`
-   仅 ClusterIP `10.96.221.78`——S3 :9000 / console :9001，**无 NodePort**，
-   需要浏览器直传时必须另行暴露对外端点）。
-   签名 host = 该地址，前端经代理转发时 `changeOrigin` 后 Host 头一致才能通过
-   SigV4 校验。前端配套改动见 `ani-console/docs/kb-upload-fix-frontend-notes.md`。
+3. **文档上传统一签名前缀（浏览器直传）**：预签名 URL 的 host 取自
+   `RUSTFS_PUBLIC_ENDPOINT`，文档上传统一按 `https://ani-rustfs-svc.ani-platform:9000`
+   地址前缀签名——kb-service 必配
+   `RUSTFS_PUBLIC_ENDPOINT=ani-rustfs-svc.ani-platform:9000` 且 `RUSTFS_SECURE=true`
+   （签名 URL 为 https scheme）。RustFS svc 仅 ClusterIP（S3 :9000 / console :9001，
+   **无 NodePort**），无需额外 NodePort 暴露；该地址需集群内外均可解析，且与
+   RustFS HTTPS 证书 SAN 匹配（证书由 cert-manager 自签 CA 签发，见注意事项 ④）。
+   前端经代理转发时 `changeOrigin` 后 Host 头一致才能通过 SigV4 校验。
+   前端配套改动见 `ani-console/docs/kb-upload-fix-frontend-notes.md`。
 4. **S3 自签证书**：RustFS HTTPS 证书由 cert-manager 自签 CA 签发，kb-service
    容器需挂 CA（secret `ani-root-ca`，cert-manager ns 提取）并设 `SSL_CERT_FILE`。
    建 bucket 用 Python minio 客户端时要 `urllib3.PoolManager(ca_certs=...)`。
