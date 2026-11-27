@@ -1,12 +1,12 @@
 # KB 主清单模板。将 __KB_*__ / __RAG_*__ 占位符替换为现场值后应用；
 # 敏感凭据（含带密码的 NATS_URL / VALKEY_URL）经 ani-kb-credentials Secret
 # 注入（见 secrets.yaml.template）。kb-service 与 rag-engine 部署在同一命名
-# 空间（示例 ani-kb-lab，按现场调整；命名与既有部署/镜像名一致）。
+# 空间（示例 ani-platform，按现场调整；命名与镜像名/既有部署约定一致）。
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: ani-kb-config
-  namespace: ani-kb-lab
+  namespace: ani-platform
 data:
   LOG_LEVEL: INFO
   # kb-service gRPC 业务端口
@@ -18,29 +18,32 @@ data:
   MILVUS_TIMEOUT: "10.0"
   # 对象存储 RustFS（S3 兼容）：预签名统一 ani-rustfs-svc.ani-platform:9000 前缀，
   # 该地址需与 RustFS HTTPS 证书 SAN 匹配；自签 CA 经 ani-root-ca Secret 挂载，
-  # 并以 SSL_CERT_FILE 指向（见 Deployment volumeMounts）
+  # 并以 SSL_CERT_FILE 指向（见 Deployment env / volumeMounts）
   RUSTFS_ENDPOINT: ani-rustfs-svc.ani-platform:9000
   RUSTFS_PUBLIC_ENDPOINT: ani-rustfs-svc.ani-platform:9000
   RUSTFS_SECURE: "true"
   RUSTFS_BUCKET: ani-kb-docs
   RUSTFS_REGION: us-east-1
   RUSTFS_PRESIGN_TTL_SECONDS: "900"
-  # inference-service 控制面（解析 served_model_name → 运行时端点）。
-  # 集群内没有固定的 inference-service:9104 服务——开发环境由
-  # p4-resolver-stub 提供该 API，按现场填写实际地址。
+  # inference-service 控制面（InferenceEndpointResolver API：解析
+  # served_model_name → 运行时端点）。按平台约定填写推理服务地址；
+  # 开发/联调环境可用同 API 的 stub 顶替。
   INFERENCE_SERVICE_GRPC_ADDR: "__KB_RESOLVER_ADDR__"
   # NATS outbox 投递。NATS_URL 含凭据时整体放 Secret，不放在本 ConfigMap。
-  # 多套部署（各自独立数据库，如 kb_lab / kb_p4test）共用同一 NATS 集群时
-  # 必须按环境改名 durable，否则同名 durable 会把它们并成一个消费组：抢到
-  # 对方消息的实例在自己库里查不到文档 → 记日志后 ack，消息永久丢失。
+  # 多套部署（各自独立数据库）共用同一 NATS 集群时必须按环境改名 durable，
+  # 否则同名 durable 会把它们并成一个消费组：抢到对方消息的实例在自己库里
+  # 查不到文档 → 记日志后 ack，消息永久丢失。单套部署保留默认值。
   NATS_PARSE_SUBJECT_V2: ani.tasks.kb.parse.v2
   NATS_REBUILD_SUBJECT: ani.tasks.kb.rebuild.v1
   NATS_PARSE_DURABLE: kb-parse-consumer
   NATS_REBUILD_DURABLE: kb-rebuild-consumer
   KB_REBUILD_CONSUMER_ENABLED: "false"
-  # Embedding：无默认向量模型，必填。SiliconFlow 端点只认全名前缀
-  # （如 BAAI/bge-m3；裸名 bge-m3 会 model_not_found）；经 inference
-  # resolver 解析的自管模型直接填 served_model_name。
+  # Embedding 默认模型名。部署不依赖该值（服务可正常启动）；CreateKB 时
+  # 优先用请求体显式指定，缺省回落本值，两者皆空返回 INVALID_ARGUMENT。
+  # 若所有 CreateKB 请求都显式携带模型，可留空。
+  # 模型名本身经推理服务 resolver 解析为运行时端点：自管模型填
+  # served_model_name；直连 SiliconFlow 类端点时填全名前缀（如 BAAI/bge-m3，
+  # 裸名 bge-m3 会 model_not_found）。
   KB_EMBEDDING_MODEL: "__KB_EMBEDDING_MODEL__"
   # 维度探测失败时的回退值（非维度真源；正常按所选模型实测自适应）
   KB_EMBEDDING_DIM: "1024"
@@ -49,7 +52,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: ani-rag-engine-config
-  namespace: ani-kb-lab
+  namespace: ani-platform
 data:
   # 无状态 gRPC（Parse/Embed/Generate/GenerateStream）
   GRPC_BIND_ADDR: "[::]:50052"
@@ -63,7 +66,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: kb-service
-  namespace: ani-kb-lab
+  namespace: ani-platform
   labels:
     app: kb-service
 spec:
@@ -82,7 +85,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: rag-engine
-  namespace: ani-kb-lab
+  namespace: ani-platform
   labels:
     app: rag-engine
 spec:
@@ -98,7 +101,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: kb-service
-  namespace: ani-kb-lab
+  namespace: ani-platform
 spec:
   replicas: 1
   selector:
@@ -180,7 +183,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: rag-engine
-  namespace: ani-kb-lab
+  namespace: ani-platform
 spec:
   replicas: 1
   selector:

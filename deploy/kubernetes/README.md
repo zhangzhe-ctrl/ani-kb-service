@@ -1,6 +1,6 @@
 # KB Kubernetes 部署
 
-KB 由两个服务组成，均部署在同一命名空间（当前开发环境为 `ani-kb-lab`，按现场调整）：
+KB 由两个服务组成，均部署在同一命名空间（示例 `ani-platform`，按现场调整）：
 
 - **kb-service**：KB 领域服务。单进程双栈——gRPC `50053`（业务 RPC）+ HTTP `8002`（`/health`、`/readyz`、`/debug/tasks`、`/metrics`）。自管向量（Milvus collection）与对象（RustFS bucket），经 gRPC 依赖 rag-engine，不调用 Core；不提供 mTLS，集群内为明文 gRPC。
 - **rag-engine**：无状态 RAG 核心（Parse/Embed/Generate/GenerateStream）。gRPC `50052` + HTTP `8001`（`/health`，gRPC 未启动时返回 503）。推理端点由 kb-service 每请求下发，自身不持有任何推理机地址。
@@ -12,26 +12,22 @@ governance 通过环境变量 `KB_SERVICE_GRPC_ADDR` 连接 `kb-service.<namespa
 | [`kb.yaml.template`](kb.yaml.template) | 主清单模板，包含两个 ConfigMap、两个 ClusterIP Service 和两个单副本 Deployment。填写后应用这一个文件 |
 | [`secrets.yaml.template`](secrets.yaml.template) | 敏感凭据 Secret 模板（PG 连接串、Milvus/RustFS 凭据、带凭据的 NATS/Valkey URL、embedding/LLM API key） |
 
-## 1. 确认首次部署的前置条件
+## 1. 准备外部依赖（全新环境）
 
-主清单创建 KB 自己的 ConfigMap、Service 和 Deployment，并经 `envFrom` 注入配置与凭据。PostgreSQL、Milvus、RustFS、NATS、Valkey、inference 控制面为外部依赖，不在本清单内。当前开发环境（10.10.1.66 集群）实际布局：
+主清单只创建 KB 自己的 ConfigMap、Service 和 Deployment，配置与凭据经 `envFrom` 注入。以下依赖需在全新环境中预先就绪，不在本清单内：
 
-| 依赖 | 集群内地址 | 说明 |
-| --- | --- | --- |
-| kb 专属 PostgreSQL | `postgresql.ani-platform.svc.cluster.local:5432` | 库按环境区分（`kb` / `kb_lab` / `kb_p4test`），用户 `ani_app_user`；角色基线见 [`../init-scripts/kb-pg/`](../init-scripts/kb-pg/00_kb_dedicated_roles.sql) |
-| Milvus | `ani-milvus.ani-platform.svc.cluster.local:19530` | kb 自管 collection |
-| RustFS | `ani-rustfs-svc.ani-platform:9000` | HTTPS 自签 CA；预签名地址需与证书 SAN 匹配 |
-| NATS | `nats.ani-platform.svc.cluster.local:4222` | JetStream；当前环境需用户名/密码，凭据在 URL 内放 Secret |
-| Valkey | `valkey.ani-platform.svc.cluster.local:6379` | 当前环境需密码；不可用时 Query 降级 DB-only |
-| inference 控制面 | 无固定服务 | 解析 served_model_name → 运行时端点；开发环境由 `p4-resolver-stub` 提供该 API（`:9104`），按现场填写 |
-
-| 项目 | 应用主清单前核对 |
+| 依赖 | 准备要求 |
 | --- | --- |
-| 命名空间 | 确认命名空间存在（示例 `ani-kb-lab`）；不存在时由有权限的运维身份 `kubectl create namespace <ns>` |
-| 安装者权限 | 命名空间内对 ConfigMap、Secret、Service、Deployment 可 `get/create/patch`。用 `kubectl --context "$KB_CONTEXT" -n <ns> auth can-i --list` 核对 |
-| 镜像与拉取 | 镜像在集群内 Harbor（开发环境 `10.10.1.66:30003/ani-gpu-platform/...`，tag 如 `kb-20261126c`；`make image` 本地构建约定为 `harbor.ani.internal/ani/...`，推送目标按现场为准）。私有仓库需在命名空间准备 `kubernetes.io/dockerconfigjson` 拉取 Secret（开发环境名为 `p4-harbor-pull`）并在 Pod spec 配置 `imagePullSecrets` |
-| RustFS CA | 命名空间需有 `ani-root-ca` Secret（键 `ca.crt`），主清单将其挂载到 `/etc/ani-ca` 并以 `SSL_CERT_FILE` 指向，供 RUSTFS_SECURE=true 的 HTTPS 校验使用 |
-| NATS durable | 多套部署（各自独立数据库，如 `kb_lab` / `kb_p4test`）共用同一 NATS 集群时必须改名 durable（见第 3 节） |
+| kb 专属 PostgreSQL | 独立实例或平台 PG 中的专属库（建议库名 `kb`，多环境隔离时按环境命名），用户 `ani_app_user`；角色基线按 [`../init-scripts/kb-pg/00_kb_dedicated_roles.sql`](../init-scripts/kb-pg/00_kb_dedicated_roles.sql) 建立（与 `migrations/000` 一致，由 `make validate-pg-init-consistency` 门禁保证）。集群内 Service 端口通常为 `5432` |
+| Milvus | 可达即可（默认端口 `19530`）；kb 自管 collection，无需预建。无鉴权时 Secret 中 `MILVUS_TOKEN` 置空 |
+| RustFS（S3 兼容） | 预签名地址前缀需与 HTTPS 证书 SAN 匹配；bucket 按需创建（模板默认 `ani-kb-docs`）。自签 CA 时，需在部署命名空间创建 `ani-root-ca` Secret（键 `ca.crt`），主清单将其挂载到 `/etc/ani-ca` 并以 `SSL_CERT_FILE` 指向 |
+| NATS | JetStream 可达（默认 `4222`），subject `ani.tasks.kb.parse.v2` 由消费端自动使用。带鉴权时凭据写入 URL 并放 Secret |
+| Valkey | 可选。不可用时 Query 降级 DB-only，不阻塞启动与就绪 |
+| 推理服务（inference-service） | 需暴露 InferenceEndpointResolver gRPC API（模板占位 `__KB_RESOLVER_ADDR__`）。KB 用它把模型名解析为运行时端点；开发/联调环境可用同 API 的 stub 顶替 |
+
+embedding 模型说明：`KB_EMBEDDING_MODEL` **不是部署必填项**——服务启动不依赖它。它是 CreateKB 未在请求体显式指定模型时的缺省回落值，两者皆空时 CreateKB 返回 INVALID_ARGUMENT。若所有 CreateKB 请求都显式携带模型名，该配置可留空。模型名本身经推理服务 resolver 解析为运行时端点：自管模型填 `served_model_name`；直连 SiliconFlow 类端点时填全名前缀（如 `BAAI/bge-m3`，裸名会 `model_not_found`）。
+
+多套部署（各自独立数据库）共用同一 NATS 集群时，必须修改 `NATS_PARSE_DURABLE` / `NATS_REBUILD_DURABLE`（如 `kb-parse-consumer-<env>`），否则同名 durable 会并成一个消费组：抢到对方消息的实例在自己库里查不到文档 → 记日志后 ack，消息永久丢失。
 
 ## 2. 准备凭据（Secret）
 
@@ -42,14 +38,21 @@ cp deploy/kubernetes/secrets.yaml.template .work/deploy/secrets.yaml
 
 | 键 | 说明 |
 | --- | --- |
-| `DATABASE_URL` | 格式 `postgresql://ani_app_user:<PG_PASSWORD>@postgresql.ani-platform.svc.cluster.local:5432/<db>`。注意集群端口是 `5432`（`5433` 仅本地 docker-compose） |
+| `DATABASE_URL` | 格式 `postgresql://ani_app_user:<PG_PASSWORD>@<PG_HOST>:5432/kb` |
 | `MILVUS_TOKEN` | 无鉴权连接置空字符串 |
 | `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` | RustFS 服务账号凭据 |
-| `NATS_URL` | 带凭据格式 `nats://<user>:<password>@nats.ani-platform.svc.cluster.local:4222`。**凭据在 URL 内，因此放 Secret 而非 ConfigMap** |
-| `VALKEY_URL` | 带凭据格式 `redis://:<password>@valkey.ani-platform.svc.cluster.local:6379/0`。旧键 `REDIS_URL` 仍可读（AliasChoices 回退） |
+| `NATS_URL` | 带凭据格式 `nats://<user>:<password>@<NATS_HOST>:4222`。**凭据在 URL 内，因此放 Secret 而非 ConfigMap** |
+| `VALKEY_URL` | 带凭据格式 `redis://:<password>@<VALKEY_HOST>:6379/0`。旧键 `REDIS_URL` 仍可读（AliasChoices 回退） |
 | `EMBEDDING_API_KEY` / `VLLM_API_KEY` | rag-engine 出站推理端点凭据；无鉴权置空 |
 
-填写后先做 server dry-run 再应用：
+RustFS 使用自签 CA 时，另需在部署命名空间准备 `ani-root-ca` Secret：
+
+```bash
+kubectl --context "$KB_CONTEXT" -n <ns> create secret generic ani-root-ca \
+  --from-file=ca.crt=<RUSTFS_CA_DIR>/ca.crt
+```
+
+填写完成后先做 server dry-run 再应用：
 
 ```bash
 kubectl --context "$KB_CONTEXT" apply --dry-run=server -f .work/deploy/secrets.yaml && \
@@ -64,16 +67,13 @@ kubectl --context "$KB_CONTEXT" apply --dry-run=server -f .work/deploy/secrets.y
 cp deploy/kubernetes/kb.yaml.template .work/deploy/kb.yaml
 ```
 
-1. 将 `__KB_IMAGE__`、`__RAG_IMAGE__` 替换为现场镜像（开发环境为集群内 Harbor，如 `10.10.1.66:30003/ani-gpu-platform/kb-service:<tag>`）。
+1. 将 `__KB_IMAGE__`、`__RAG_IMAGE__` 替换为现场镜像（`make image` 本地构建约定 `harbor.ani.internal/ani/kb-service:<version>`，推送目标仓库以现场为准）。
 2. 私有仓库时取消 `imagePullSecrets` 注释并填写拉取 Secret 名称。
-3. 将 `__KB_RAG_ENGINE_ADDR__` 替换为 rag-engine 集群内地址，如 `rag-engine.ani-kb-lab.svc.cluster.local:50052`（与实际命名空间一致）。
-4. 将 `__KB_RESOLVER_ADDR__` 替换为 inference 控制面实际地址（开发环境为 `p4-resolver-stub.ani-kb-lab.svc.cluster.local:9104`）。
-5. 将 `__KB_MILVUS_ADDR__` 替换为 Milvus 地址，如 `ani-milvus.ani-platform.svc.cluster.local:19530`。
-6. 将 `__KB_EMBEDDING_MODEL__`（必填，无默认）与 `__RAG_EMBEDDING_MODEL__`（兜底模型，一般与前者一致）替换为模型名：SiliconFlow 端点用全名前缀（如 `BAAI/bge-m3`），自管模型填 served_model_name（经 resolver 解析）。
-7. 多套部署共用同一 NATS 集群时，必须修改 `NATS_PARSE_DURABLE` / `NATS_REBUILD_DURABLE`（如 `kb-parse-consumer-<env>`），否则同名 durable 会并成一个消费组，消息被错误属主 ack 后永久丢失。
-8. 命名空间不是 `ani-kb-lab` 时，替换所有资源的 `namespace:` 字段。
-
-已有安装以现场 ConfigMap、Secret、Service 和 Deployment 为基础，保留正在使用的镜像与地址，将本次改动合入现场清单。注意现场存量部署可能仍在使用旧键 `MINIO_*` / `REDIS_URL`（代码经 AliasChoices 兼容读取），新部署统一使用 `RUSTFS_*` / `VALKEY_URL`。
+3. 将 `__KB_RAG_ENGINE_ADDR__` 替换为 rag-engine 集群内地址，如 `rag-engine.ani-platform.svc.cluster.local:50052`（与实际命名空间一致）。
+4. 将 `__KB_RESOLVER_ADDR__` 替换为推理服务 resolver 地址（格式 `<host>:<port>`，按平台推理服务实际暴露填写）。
+5. 将 `__KB_MILVUS_ADDR__` 替换为 Milvus 地址（格式 `<host>:19530`）。
+6. 按第 1 节语义决定是否填写 `__KB_EMBEDDING_MODEL__` / `__RAG_EMBEDDING_MODEL__`（后者仅作请求未携带模型名时的兜底，一般与前者一致）。
+7. 命名空间不是 `ani-platform` 时，替换所有资源的 `namespace:` 字段，并同步 RustFS 预签名地址（`RUSTFS_ENDPOINT` / `RUSTFS_PUBLIC_ENDPOINT`）与证书 SAN。
 
 ## 4. 应用并检查
 
@@ -105,3 +105,18 @@ kubectl --context "$KB_CONTEXT" -n <ns> logs deployment/kb-service --tail=100
 - 探针语义：`startupProbe`（`/health`，60×3s）覆盖启动期连接 PG/Milvus/RustFS/NATS 的耗时；`/readyz` 仅以数据库连接池 + outbox dispatcher + gRPC server 门控流量，NATS / rag-engine / Milvus / RustFS 的不可用是设计内降级，只反映在 `dependencies` 字段。
 - 验证数据链路：经 governance 发起一次知识库查询（governance 未接线时先在 governance Deployment 注入 `KB_SERVICE_GRPC_ADDR` 并重启）；确认文档上传后 `parse_status` 由 pending 变为完成（NATS outbox → parse consumer → rag-engine）。
 - 更新 ConfigMap 或 Secret 后重启 Deployment 以加载新配置。
+
+## 附：开发集群参考对照（仅辅助验证本文档，非目标环境）
+
+下表来自 10.10.1.66 开发集群实查，用于核对本文档流程是否可走通；其中的命名空间（`ani-kb-lab`）、stub 地址、镜像 tag 等均为该环境特有，不要照抄到全新环境。
+
+| 本文档条目 | 10.10.1.66 实际值 |
+| --- | --- |
+| 部署命名空间 | `ani-kb-lab`（服务名 `kb-service` / `rag-engine`，另有 `p4-embed`、`p4-resolver-stub` 两个测试桩） |
+| PostgreSQL | `postgresql.ani-platform.svc.cluster.local:5432`，库按环境区分（`kb_lab` / `kb_p4test`） |
+| Milvus | `ani-milvus.ani-platform.svc.cluster.local:19530` |
+| RustFS | `ani-rustfs-svc.ani-platform:9000`，CA 来自命名空间已有 `ani-root-ca` Secret |
+| NATS | `nats.ani-platform.svc.cluster.local:4222`（带用户名/密码） |
+| Valkey | `valkey.ani-platform.svc.cluster.local:6379`（带密码） |
+| resolver | 无正式推理服务，由 `p4-resolver-stub.ani-kb-lab.svc.cluster.local:9104` 顶替 |
+| 镜像 | 集群内 Harbor `10.10.1.66:30003/ani-gpu-platform/...`，日期式 tag（如 `kb-20261126c`），拉取 Secret `p4-harbor-pull` |
