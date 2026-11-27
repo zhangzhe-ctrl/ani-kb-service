@@ -41,9 +41,9 @@ data:
   # Embedding 默认模型名。部署不依赖该值（服务可正常启动）；CreateKB 时
   # 优先用请求体显式指定，缺省回落本值，两者皆空返回 INVALID_ARGUMENT。
   # 若所有 CreateKB 请求都显式携带模型，可留空。
-  # 模型名本身经推理服务 resolver 解析为运行时端点：自管模型填
-  # served_model_name；直连 SiliconFlow 类端点时填全名前缀（如 BAAI/bge-m3，
-  # 裸名 bge-m3 会 model_not_found）。
+  # 模型名经推理服务 resolver 解析为运行时端点，统一填推理服务可解析的
+  # served_model_name（全名前缀格式如 BAAI/bge-m3 仅适用于 SiliconFlow 类
+  # 直连端点；当前部署形态不支持公网 HTTPS 推理端点，不适用）。
   KB_EMBEDDING_MODEL: "__KB_EMBEDDING_MODEL__"
   # 维度探测失败时的回退值（非维度真源；正常按所选模型实测自适应）
   KB_EMBEDDING_DIM: "1024"

@@ -20,12 +20,12 @@ governance 通过环境变量 `KB_SERVICE_GRPC_ADDR` 连接 `kb-service.<namespa
 | --- | --- |
 | kb 专属 PostgreSQL | 独立实例或平台 PG 中的专属库（建议库名 `kb`，多环境隔离时按环境命名），用户 `ani_app_user`；角色基线按 [`../init-scripts/kb-pg/00_kb_dedicated_roles.sql`](../init-scripts/kb-pg/00_kb_dedicated_roles.sql) 建立（与 `migrations/000` 一致，由 `make validate-pg-init-consistency` 门禁保证）。集群内 Service 端口通常为 `5432` |
 | Milvus | 可达即可（默认端口 `19530`）；kb 自管 collection，无需预建。无鉴权时 Secret 中 `MILVUS_TOKEN` 置空 |
-| RustFS（S3 兼容） | 预签名地址前缀需与 HTTPS 证书 SAN 匹配；bucket 按需创建（模板默认 `ani-kb-docs`）。自签 CA 时，需在部署命名空间创建 `ani-root-ca` Secret（键 `ca.crt`），主清单将其挂载到 `/etc/ani-ca` 并以 `SSL_CERT_FILE` 指向 |
+| RustFS（S3 兼容） | 预签名地址前缀需与 HTTPS 证书 SAN 匹配；bucket 按需创建（模板默认 `ani-kb-docs`）。需在部署命名空间创建 `ani-root-ca` Secret（键 `ca.crt`），主清单将其挂载到 `/etc/ani-ca` 并以 `SSL_CERT_FILE` 指向——kb-service 与 rag-engine 都经该 CA 访问 RustFS HTTPS（rag-engine 的 Parse 会直接下载预签名 URL）。当前部署形态出站 HTTPS 仅 RustFS，bundle 只需包含 RustFS 签发 CA；`SSL_CERT_FILE` 会替换进程默认信任链，未来若接入公网 HTTPS 端点需将公共根证书并入同一 bundle |
 | NATS | JetStream 可达（默认 `4222`），subject `ani.tasks.kb.parse.v2` 由消费端自动使用。带鉴权时凭据写入 URL 并放 Secret |
 | Valkey | 可选。不可用时 Query 降级 DB-only，不阻塞启动与就绪 |
 | 推理服务（inference-service） | 需暴露 InferenceEndpointResolver gRPC API（模板占位 `__KB_RESOLVER_ADDR__`）。KB 用它把模型名解析为运行时端点；开发/联调环境可用同 API 的 stub 顶替 |
 
-embedding 模型说明：`KB_EMBEDDING_MODEL` **不是部署必填项**——服务启动不依赖它。它是 CreateKB 未在请求体显式指定模型时的缺省回落值，两者皆空时 CreateKB 返回 INVALID_ARGUMENT。若所有 CreateKB 请求都显式携带模型名，该配置可留空。模型名本身经推理服务 resolver 解析为运行时端点：自管模型填 `served_model_name`；直连 SiliconFlow 类端点时填全名前缀（如 `BAAI/bge-m3`，裸名会 `model_not_found`）。
+embedding 模型说明：`KB_EMBEDDING_MODEL` **不是部署必填项**——服务启动不依赖它。它是 CreateKB 未在请求体显式指定模型时的缺省回落值，两者皆空时 CreateKB 返回 INVALID_ARGUMENT。若所有 CreateKB 请求都显式携带模型名，该配置可留空。模型名经推理服务 resolver 解析为运行时端点，统一填推理服务可解析的 `served_model_name`（全名前缀格式如 `BAAI/bge-m3` 仅适用于 SiliconFlow 类直连端点；当前部署形态不支持公网 HTTPS 推理端点，不适用）。
 
 多套部署（各自独立数据库）共用同一 NATS 集群时，必须修改 `NATS_PARSE_DURABLE` / `NATS_REBUILD_DURABLE`（如 `kb-parse-consumer-<env>`），否则同名 durable 会并成一个消费组：抢到对方消息的实例在自己库里查不到文档 → 记日志后 ack，消息永久丢失。
 
