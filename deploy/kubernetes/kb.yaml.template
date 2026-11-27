@@ -1,0 +1,215 @@
+# KB 主清单模板。将 __KB_*__ / __RAG_*__ 占位符替换为现场值后应用；
+# 敏感凭据经 ani-kb-credentials Secret 注入（见 secrets.yaml.template）。
+# kb-service 与 rag-engine 部署在同一命名空间（示例 ani-platform，按现场调整）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ani-kb-config
+  namespace: ani-platform
+data:
+  LOG_LEVEL: INFO
+  # kb-service gRPC 业务端口
+  GRPC_PORT: "50053"
+  # 无状态 rag-engine（Parse/Embed/Generate/GenerateStream）
+  RAG_ENGINE_GRPC_ADDR: "__KB_RAG_ENGINE_ADDR__"
+  # 向量库 Milvus（kb 自管 collection；凭据见 Secret）
+  MILVUS_ADDR: "__KB_MILVUS_ADDR__"
+  MILVUS_TIMEOUT: "10.0"
+  # 对象存储 RustFS（S3 兼容）：预签名统一 ani-rustfs-svc.ani-platform:9000 前缀，
+  # 该地址需与 RustFS HTTPS 证书 SAN 匹配
+  RUSTFS_ENDPOINT: ani-rustfs-svc.ani-platform:9000
+  RUSTFS_PUBLIC_ENDPOINT: ani-rustfs-svc.ani-platform:9000
+  RUSTFS_SECURE: "true"
+  RUSTFS_BUCKET: ani-kb-docs
+  RUSTFS_REGION: us-east-1
+  RUSTFS_PRESIGN_TTL_SECONDS: "900"
+  # inference-service 控制面（解析 served_model_name → 运行时端点）
+  INFERENCE_SERVICE_GRPC_ADDR: inference-service.ani-system.svc.cluster.local:9104
+  # NATS outbox 投递。多套部署（各自独立数据库，如 kb_lab / kb_p4test）共用
+  # 同一 NATS 集群时必须按环境改名 durable，否则同名 durable 会把它们并成
+  # 一个消费组：抢到对方消息的实例在自己库里查不到文档 → 记日志后 ack，
+  # 消息永久丢失。单套部署保留默认值。
+  NATS_URL: "__KB_NATS_URL__"
+  NATS_PARSE_SUBJECT_V2: ani.tasks.kb.parse.v2
+  NATS_REBUILD_SUBJECT: ani.tasks.kb.rebuild.v1
+  NATS_PARSE_DURABLE: kb-parse-consumer
+  NATS_REBUILD_DURABLE: kb-rebuild-consumer
+  KB_REBUILD_CONSUMER_ENABLED: "false"
+  # Valkey 会话缓存（不可用时 Query 降级 DB-only，不阻塞启动与就绪）
+  VALKEY_URL: "__KB_VALKEY_URL__"
+  # Embedding：无默认向量模型，必填。SiliconFlow 端点只认全名前缀
+  # （如 BAAI/bge-m3；裸名 bge-m3 会 model_not_found）
+  KB_EMBEDDING_MODEL: "__KB_EMBEDDING_MODEL__"
+  # 维度探测失败时的回退值（非维度真源；正常按所选模型实测自适应）
+  KB_EMBEDDING_DIM: "1024"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ani-rag-engine-config
+  namespace: ani-platform
+data:
+  # 无状态 gRPC（Parse/Embed/Generate/GenerateStream）
+  GRPC_BIND_ADDR: "[::]:50052"
+  # 仅当请求未携带模型名时的兜底；正常由 kb-service 每请求下发
+  RAG_EMBEDDING_MODEL: "__RAG_EMBEDDING_MODEL__"
+  VLLM_MODEL: ""
+  # 模型上下文窗口（CompactAndRefine 分段预算依据），按实际部署模型填写
+  VLLM_CONTEXT_WINDOW: "32768"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ani-kb-service
+  namespace: ani-platform
+  labels:
+    app: ani-kb-service
+spec:
+  type: ClusterIP
+  selector:
+    app: ani-kb-service
+  ports:
+    - name: grpc
+      port: 50053
+      targetPort: grpc
+    - name: http
+      port: 8002
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ani-rag-engine
+  namespace: ani-platform
+  labels:
+    app: ani-rag-engine
+spec:
+  type: ClusterIP
+  selector:
+    app: ani-rag-engine
+  ports:
+    - name: grpc
+      port: 50052
+      targetPort: grpc
+    - name: http
+      port: 8001
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ani-kb-service
+  namespace: ani-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ani-kb-service
+  template:
+    metadata:
+      labels:
+        app: ani-kb-service
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kb-service
+          image: __KB_IMAGE__
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: ani-kb-config
+            - secretRef:
+                name: ani-kb-credentials
+          ports:
+            - name: grpc
+              containerPort: 50053
+            - name: http
+              containerPort: 8002
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ani-rag-engine
+  namespace: ani-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ani-rag-engine
+  template:
+    metadata:
+      labels:
+        app: ani-rag-engine
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: rag-engine
+          image: __RAG_IMAGE__
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: ani-rag-engine-config
+            - secretRef:
+                name: ani-kb-credentials
+          ports:
+            - name: grpc
+              containerPort: 50052
+            - name: http
+              containerPort: 8001
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
