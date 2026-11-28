@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:d54638db88576f33856a755a36ae0156b88c230b22eb3fb805627205802febe7",
+  "claims": [
+    {
+      "id": "claim_552592f621d64c6ea83ac71022ab1e44",
+      "statement": "Query 在提交给 orchestrator 前于同一事务写 session 与用户消息。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L1688-L1744",
+          "version": "repo-lines-v1:sha256:97a2186d432746f81e5e4ae32d10c068faf5caf4de1be100862d04eb85bc98c3:eyJzZWxlY3RlZExpbmVDb3VudCI6NTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImYzMjc0NmE3M2Y5NDJmNWE1ZmQ4YmYzM2ZkM2MzNzRmYzljMDQzYzYyNWFjNjBkMzI4NGY4ZGJlNzIxNTM4ZGIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdkYjExMTg5MWExYWFkYzdjZjkwOGE2OTFjZDRhZDIxNDY1ZTQ5ODU4YjkyNDFiZjcyZDgxNGUyN2IwY2IzNTAiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjAxM2QwM2IxNTZkMzEwNDJhNjJjMWE1YjBjMzMyYmJhYjZhYmNmZjQwNzZkYWJiMTk5MjcxZjk0MTBjM2IxYWMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJmODQxOTAzNjVkODBlNDAxOTUwYTQ0YTUzNWJlYjcwOTc5NGYwZGI1NWM1ODEzYTNhNjk5ZDY3NDZiNWNlZTgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_74a17a1ff0f446628898da113652abc5",
+      "statement": "助手消息持久化答案、来源与 token 用量。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L2178-L2204",
+          "version": "repo-lines-v1:sha256:daca26bc5d741ce86f388187e3ac8de0cc0f38cfba11d789c5958ceb10e3d8dc:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJhN2ZhYTU0ZTYxODYyZGRjZmRhZDdkMzA2MTk2NzIxZDQyYzcyNWZjM2RhNmQ1MTViZDNlNjZkN2UzMjZmZDEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU1MDMyZTk2NGQwOTMyMzUxZTVkMTg1MjY5MjgxYjE3MWEzYTA5YjA4YjI4NmU2NjFlYTQ3MDMyM2M4MmViNGQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM4ZTc0NzIyZDVkNGFhNmMyMWUwYzcxZmFjODc5NWZiZjVhYjM2ZjIyZTA0NmIyYmVjZDliYjViMzZiNzA5NzkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZlNTI5ZGVhZGVhMDk5YmZlOTlmOTA5ODMwOGE3NmRmMDY4ZGVlMzY5MjA1MTQ2NzM5MzBkODk0NGYwODk0MGEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0f4106f7700d43ca959c908155da88ef",
+      "statement": "Valkey 默认保存最近 20 条消息和 24 小时 TTL，缓存读失效时 Query 查 PostgreSQL。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L2401-L2426",
+          "version": "repo-lines-v1:sha256:66b01ee3223037874cb45a2254b60dc331bcfa990723545ab896d5d68a6fb20d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhhMmRkYWMwMmM5YzdiMGIxODIxYmMyY2UzMjRmMzM0ZWI0NDkzMGI5Mzg3MTU0ODY5NTcyMmRkNzcwMmI2YWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZiMWJmOTJmNWMwNDFkN2FkNzcxNGUwMDM5ZGI5NzBjMmU4ZDViY2ZmZjFmN2RiMTIwY2YzNDkzODJmNWNlY2IiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVlNjNhOTBjMTVlYjkwZDM5OTdmYjk2ZGFjMTE3ODZkN2Q5Y2E3ODI1Mzk1ZDE1OGZmZDRmOTk2MDU0OTVhMDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVkODk5ZTlkZDNhNGRlNDM2ZWE1OTFjMmYyZmNjNDcwZjk4ZDA3NzRlMWIyZmIyNjliZGIyMDYwNGY2MzRmNzcifQ"
+        },
+        {
+          "resource": "repo://app/session/cache.py#L30-L79",
+          "version": "repo-lines-v1:sha256:b88bdfac477ee7b65d7645cfa5b4f1a822db029c3d5e4f26b4e3d03657226430:eyJzZWxlY3RlZExpbmVDb3VudCI6NTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY0YmUzNGNhYjQ5NDNiMzQ3ZDNhMmY2NTY0ZDhmZWFmYWVkZWYxZDAxNGFhMGUwYTQxNGJjMzY5NDhjNDM3NDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgxNjkxOThjOGIwZDhlMzBjOTJhMDJlMTg4ZjBhNWU1MDZiODA2MmZkN2YxZjgxYjBkOTVhY2NjMDk2YjBlZDMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU1YzFjNDYyZTJhMzlkNzQ3NTlmNWUxYjEyNmY3NjgzYTJiNzMwMTE4ZTE4ZjUxMjJiMDhjZWRlZWI2NTBlMjMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg2MzRlZTBkMGQ3NTkxZjQzNmExMjg1Mjg2MDdkNDNkMGRmYTM2YTgwOWQyMzNhY2VlOTc1NTAzZDRlMTZkOGEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_f91489460c5c4fca809447da3e651e6c",
+      "statement": "GetSessionMessages 核验租户与知识库的会话归属，并用组合游标分页。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L2587-L2644",
+          "version": "repo-lines-v1:sha256:0b03d954fed999fe165edae03836db1d2be87c195f778bfe30e6575f5c3940ba:eyJzZWxlY3RlZExpbmVDb3VudCI6NTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZhMDRkZjZlMzliYzcyZjM1M2ViNmE2NzhjMmEzYjlkMDZjODg0Y2IxMGVhZjQ2NDg0NmJiNTc0OWFkNmRjZjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE2N2VmNDY5MGY4NWM1MmEwMmUzOGJhNmVhYmY1Y2ViZTU5NTFjZGNjNDVjMjhjMjQ2YTg5N2IzZTRhODk3Y2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRhMjJmMzZkMzM4ZTYxMjQ4MWI1MGQ5YWE2YTUzMWVhOTc2ZjJlMmY5YWE0OGUzMTgzNDYyMGIwZTRmZjJhMzQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_65f6a9fe2ed54d90a86931265f58c9e6",
+      "statement": "引用由助手消息来源投影，按单条消息中每个文档保留最高分结果。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L3305-L3358",
+          "version": "repo-lines-v1:sha256:aba3101b9e36ab9bcb0147f348e636d03c4989b96f892ef23fffc92d18bbfcaf:eyJzZWxlY3RlZExpbmVDb3VudCI6NTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUyZjAxMDA5ZGNhZTYzYjdiNzA4NjYzMGZlMjQ0NGUxMTA5MTg4MjZhYTg1MmUwMWNmZDdlMzQ4ODM5NmZiODciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY1MDdhZTlmOWUyZmQ2ZTJiNTFiY2Q1NzhhZmMzYTgwNTZmN2EyNzBlZmFlMjgyMmViMzQ5MjkxNWI1NDQ1MWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRhMWRkYTdiOTJjZWNmMmQxNjg0ZWRiMzZhNGJhYzA1OWYyMjQ3NzFkODlkNjIyNjRmNTU4MGVkMjU4ODEzMGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImExN2E0Njc1MTIxYTUwOTc3ZjAwMzEzNjNjZmRiMjViYTBjYjk1ZTQ2ZDg5MGU4YjBjNWNlYWZlZWNiYzFkMGMifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-11-28T07:42:58.276Z"
+  }
+}

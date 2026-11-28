@@ -1,5 +1,7 @@
 # ANI 知识库服务（kb-service）
 
+当前实现见 [源码 Wiki](openwiki/quickstart.md)。
+
 ANI 平台的知识库领域服务：管理知识库（KB）、文档与解析产物、向量检索与多轮问答会话。
 以 gRPC 对外提供业务 RPC，同进程附带 FastAPI 端点用于健康检查与指标暴露。
 

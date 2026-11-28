@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:a9cba82a2a423d07b9cd9acaf97402f6f8f3912acabc02070ba68417c551c3ca",
+  "claims": [
+    {
+      "id": "claim_e8b9558bff2b48d8b12388d2ea316f92",
+      "statement": "业务在事务中持久化操作与 outbox，操作字段按租户和幂等请求标识管理。",
+      "evidence": [
+        {
+          "resource": "repo://app/repositories/operation.py#L91-L133",
+          "version": "repo-lines-v1:sha256:a1f57306c6742c8e71a4064264d8d56bd754c042b9db6c2a1298f248666a41b5:eyJzZWxlY3RlZExpbmVDb3VudCI6NDMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0MGNjZTljYTA0ODI3ZTRjNDBiNjQ3ZGY0ZjY5MTRhMDE4ODQxYWMxODVlNTc1ZTgyYjc0MTU4M2VjMjM2MjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJjOGQ3NTUwNWNkMDJjNmM4YWFkMDQ0Zjk5OWY2NDBhODQ2MWYxZjJjMzRiM2QwM2ZmY2EwOTI5NjVlYjA5MTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIzZGYyYWNmMDZlOGMzZjAzYzcxMzVjNmU4YWM1YTljYTU0MzJhYmUwNmE3NGFjYTBmZGQ5YTUzYTAwOGY5ODciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA2ZTEzNzcwNGM5ZTVkM2EyZjI1YjZmZDMyYjE4MzA2NGEwZmUwYzY2YWMwNmMyZGE4YTIwMmJjYmNmNjU5MzUifQ"
+        },
+        {
+          "resource": "repo://migrations/010_kb_operations.sql#L10-L35",
+          "version": "repo-lines-v1:sha256:a0b3476b344346f20505d211eb7d1b31db576f4de6671161d3ab707fa80f8638:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJhZTAzYWM2ZDhkYmY5NTMxNmE4OGFiMTk4ZDA3ZGE0MzczYmJlMzUxNzgyMDdmNjRkYWI3YzRkOGIyNmJlZDkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQxMmRmM2I3YjJjNGFjM2ZmNTAxMDUwODllNWRmZTE0Y2NmYWU4NGJlNWRiMjlhY2RjYTlhZDI1MzcwYjU5YWYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjcxZmM0NmM5YmU5NjEyYTY4YWI0YWYyODA5ZDlhYzBjODFmMTVkMmJjM2I4NDkwNjQwYTMzNDUxOWFkZDVjNDkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7b5c539849ed4667b2639e86fbfa75ca",
+      "statement": "操作列表使用 tenant、operation type、resource、status 与时间/ID 组合游标。",
+      "evidence": [
+        {
+          "resource": "repo://app/repositories/operation.py#L259-L346",
+          "version": "repo-lines-v1:sha256:e6b83e17e0650c7c95f5142fdcbef27c92465b8e0d0fa15c267d67485884820d:eyJzZWxlY3RlZExpbmVDb3VudCI6ODgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAzMWUyNDRkYmEzMTljNmJiOGNjNTRmOGNlY2YyYmQwNzU2ZGE2YzdiNTdlNzAzMWE1ZjEyMWIyYTM5OGZhMGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZjNjhjZmMwMmE2ZTE4NGM2OGEzODM5NTUzMTVkZmFmYzA5ZWYxNWI2YmY4ZmVjZmM4ZWMxZTI2NzNhOTQ0OTciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM1Y2YyNDMxYThhY2I4ZjRmNDBkNTBiMTc3MDUzMDJiM2Y4MWJiMmNiNTVmMTdjMWU5NjBjNDY1Mzg5MTg0OWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijg2MmNiMDE1ZGVjYmVmY2RjMTI5MmRhNTdlYTFmYzk4NzE5NmEyMjRmMjZjMjdlYTY1YTdjYjNkOWM5MjUxZDEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7f69fd9d383049698cf459b6bd539441",
+      "statement": "JetStream 发布等待确认后批量标记 outbox，未发布的记录仍可供后续轮询。",
+      "evidence": [
+        {
+          "resource": "repo://app/outbox/dispatcher.py#L215-L300",
+          "version": "repo-lines-v1:sha256:3a842351a9e1ef498f171ed6f219e6b181ee1030cb35dcbdd94e375a5350e361:eyJzZWxlY3RlZExpbmVDb3VudCI6ODYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMxYzUzNWM3ZGI4NmEyNTUwYjIyMjZmNzE3MmEzZGVkOWNkOTRmNThiMDZhMjQ4NDNjZmYzMzIyZjMwOTk2OGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMDEwNWUwYTY4NTIxYzNkMzMyNjE1MzkwZTg1OWUzOWNmMjQxMjc0YTdkNzgxZDE5NmEzYWRhMDdiMTBmZDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ3ZTU4MGVlMjZlOThkM2U1Zjk5NzE0NDJiMDczNjE4ODFhMTMyYmQ0NjUxZDU0ODcxMjJjOTFiN2NhNDcxZGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI2OGQ5MmQwNmJiMTRkOTFjYTMzOTdjMDk5NDE0NTFhOTNjMzk5MDI2ODRhYmE1YjIyNTVmNGE4MWUwZmFjMTQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7912923c6c4641fb88c02319b366bd59",
+      "statement": "解析 consumer 正常处理后 ACK，处理期间续交付，未捕获异常则留下重投。",
+      "evidence": [
+        {
+          "resource": "repo://app/consumers/parse_consumer.py#L275-L343",
+          "version": "repo-lines-v1:sha256:b07c7dbb28872e7310ac978e3de52c8d3252eee77606a171038d5dc08ab55af6:eyJzZWxlY3RlZExpbmVDb3VudCI6NjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNhMDM3YWYwOGYxODJjMWE3N2ZkMDlhMzExYmFiZDgwN2QyNjk2NDBiMjU2OWIyYjMyZmEwZDc5NWYyNDc2M2MiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUxODYyZTJmZWI4YmJjYmM3Y2NhNmYxMGE4NTAzMDJhNTJjY2EyM2IwOTE0NjdiMzljMDcyOGY3OGE4OTU4MTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ4MjJkNDFiOGY0YzQ0ZWQ1MWY4YzhiZjQ4YjI1NWJhNjM3ZmVjNTg0NTczY2E2NjBmOTYyN2UzZWExYWJmZTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVhZWU1NmI2MTFlNmRiOGYyOTYzMTg2ZjMyZjU3MDYyMzAyNTYyZWEyYjZhY2M5YTRkOWQyNjE0NzE4MDhlMWYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7a4efcd2c5404ceda19f4a1877e7ae3f",
+      "statement": "解析 consumer 依据文档 ready 或 failed 收尾对应任务及解析审计。",
+      "evidence": [
+        {
+          "resource": "repo://app/consumers/parse_consumer.py#L510-L555",
+          "version": "repo-lines-v1:sha256:f49204f85fe4dede14281add78d7c2d50b35ea12d46e5c62b222ac1883545d86:eyJzZWxlY3RlZExpbmVDb3VudCI6NDYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ1YjAyYjIwNDBiNzI4NWVmYWI4NGQ5YTZjMjZkZDVlMWYxMTExYjVhOTYwNTI5NTc4NjBmY2JjNDg2OGE1NTIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMDEwNWUwYTY4NTIxYzNkMzMyNjE1MzkwZTg1OWUzOWNmMjQxMjc0YTdkNzgxZDE5NmEzYWRhMDdiMTBmZDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE1NWJkMjE0MzY4M2RlYzc5NjViNDc5MGJlYTc2MWYyMDBiMzA4NDY1OTE0MjE0OGRkMjJiY2EwOWJlYWNiYWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRjMmFmYjVhNjI2MTFlOGZiMGE3YTYyYzM3NTY3NDIzMTFkZmMwMmYzNTY1NWI1NmUwOWI2MjQxZjAyMjFmN2MifQ"
+        },
+        {
+          "resource": "repo://app/consumers/parse_consumer.py#L626-L710",
+          "version": "repo-lines-v1:sha256:bceea1969567794211f3ea2b272e79ddc2fe2dbd4cf681209b8962c9d12eac5b:eyJzZWxlY3RlZExpbmVDb3VudCI6ODUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBmYmI2ZThmN2Y4OTc2Y2RjNTRhY2E3YTIzY2RjM2Y1MWY0YmQ0MTM2MjBiZjI2MGUyMDI2NDdlMzdhYzgzZDIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRjNzhhNzM1OWJiZjA4N2Q3ZjliMTk1MmQ2OTZmMmQ5ZmJiODBhODA0YTc2MWQ5NTY4NzZiNDMzMGNiMjZiMzIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU1Yjc3NGE5NGU5OGU2ZWE5Njc2ZmIxNTMxNWI0ZTg5NzQ5NDQwMThiMjM2ZTBmN2RmOTg1ZTc2ZjgwNTU5NGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU2ZGZiZjQ1M2Y3ZjFiZWJhYjcyODM2MWIwZjM5M2VlYjRjMWZiNjY4ZjllYTIyYjkxNmRhY2Y1ZGZmODFkODMifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-11-28T07:42:58.276Z"
+  }
+}

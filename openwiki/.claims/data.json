@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:25622df26648d5cefb9ac6c3c694678f6b277f83b61ca001aa95780cd668ee3c",
+  "claims": [
+    {
+      "id": "claim_d4e6f3716c754105b795106d3dbaccfd",
+      "statement": "CreateKB 先建立 PostgreSQL 记录，再创建 COSINE Milvus collection 并记录其名称。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L397-L413",
+          "version": "repo-lines-v1:sha256:9c4a1768189ac52ec8e54f7f09d51aa132c14b0355b0c7adcb894f8ed3d489c5:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJlN2UxYTQ2ODMxZGZmNzdjMGJhYmQ4NGEwNmYyNjNiMWQ0MTNjMDY3ZDYzOTNmMGUxNGYzZWI4M2ZkM2M4MjUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImFmMzlhMDBhYjk0NjRkZjZiMzI0MWIxYzY5MDg1ODhiZmJiNTU0Y2M0YmI5ZTMxNjRiOWNkYmIyZTk4MTE2NWUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIzMjA4ZWFjNGE3NDAzMTc3YjYwZDU3MTZlMjQwNGFkMjA2NzVhMGFjZDcxMDI0Y2FlOWVjZjJmYjA3YTk0MDkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk3ZmFlNWVhNzU3NDU5N2EwNzFiYzFjM2JlNzhlZjVmNThkMTNkMTY2YWJlZjczODhkZGJiNWU5MGEwOWJkZTEifQ"
+        },
+        {
+          "resource": "repo://app/api/grpc_server.py#L466-L512",
+          "version": "repo-lines-v1:sha256:971f176e60a3514af2e05476d82907efbbc5846b51c02622adf4c86a627db683:eyJzZWxlY3RlZExpbmVDb3VudCI6NDcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI1NjljYjA5MjgwZWUwNzgxOTQ1ZTQ4ZDQwNDFiZDJkZmFhZTY5MWFkMmVhYmY1ZDNjYmEwODQ2YzcyMTZjYWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVjMzU1YjZjN2YzNjZlMGYyNDlkNmJjYmFmMzRkNTBhOGNlMDM5ZDJkZTgxYWQ1ZmU5NDBiMmZjNTcwZWRkYTkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEyNzNmZWYzN2NmNmM5OWFjOGU2MjhjZGVmZTVkMTBjNDMzMmI2MGUwNzA4ZGMxODU4YzFhNzA5MDE1ZDY0ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImZmMzU1M2IzZjY2NDAxNjViY2IyNGM1YjU5YmNlNzBjNDg5MGIzMzAzY2RhYzgxMzVjMDA0MGFjY2Q1ZjZmY2YifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_41d6eb807f1548fa8733226644d0c11e",
+      "statement": "embedding 维度探测不可用时，CreateKB 使用配置的缺省维度。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L466-L495",
+          "version": "repo-lines-v1:sha256:daba34851836bf1815b6b2dbc0ef5bcf0a32ab103ee672d9f017935603a66224:eyJzZWxlY3RlZExpbmVDb3VudCI6MzAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI1NjljYjA5MjgwZWUwNzgxOTQ1ZTQ4ZDQwNDFiZDJkZmFhZTY5MWFkMmVhYmY1ZDNjYmEwODQ2YzcyMTZjYWEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU1MDMyZTk2NGQwOTMyMzUxZTVkMTg1MjY5MjgxYjE3MWEzYTA5YjA4YjI4NmU2NjFlYTQ3MDMyM2M4MmViNGQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjEyNzNmZWYzN2NmNmM5OWFjOGU2MjhjZGVmZTVkMTBjNDMzMmI2MGUwNzA4ZGMxODU4YzFhNzA5MDE1ZDY0ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNkODg2NWY4Njg4MDQ4OGFjMjUzYjM3YmEwYTg1N2VmM2E1M2IzNTc4ZTFkMzk0NzUwM2RkZjM1NGRmZGIxZWQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_02535aea287d454e90234f346984ec4b",
+      "statement": "已删除的 KB 不再作为同名创建请求的有效重放结果。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L365-L384",
+          "version": "repo-lines-v1:sha256:26d9b7a64fe273a695be6cb74bc5893f1e970e1c5350b60f0dfe979c92ec27be:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQ2ZWUzZjVlZWI4NWVmNDY1MTBjM2NhM2YwOWMxMTE5NDgzMmE1YWQ4NDUyMzdkYzA2MDQ0MTBlNGY4NTNhNGMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBlNTgwNmE0ZmNjMjBiMTQ0OGRlZTkxOWU5MDNmODAxYzM5MTYwZjg1YmI4N2FkODY2NjFhYjMyNDAyZTQ0ZGEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI4ZjgyN2IxODQ5YTQwNTNhYWU0NmU2Nzk0YzBhOTFjYTEyZTgzOGYzNTEyNGI4ODQ3MmRiZGY2MDUxNjQwOTYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU0N2I2NGZkOWY4Nzg0NzBmZjM4Yjc2NzZkNmNlODFlZmU4OWRlZmIyMTQyM2JhMjJjZTJkZmQ4ZmE3Y2I3NzkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_b7bf88756994478597a047825c26b289",
+      "statement": "DeleteKB 清理 DB 后尽力清理 Milvus collection 与 RustFS 前缀。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L774-L877",
+          "version": "repo-lines-v1:sha256:b0b5d57cd8a1e105a7a18365a60ec567e78ead78213e74d3dbcafb32874a1271:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA0LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI5ZDUxNzBlMWNhZDlmMGRlYjUyY2JlODllZDFiZGExNjAxZjNlNzUxMGQ3MTk4ODA3Zjg3NGQ3NjcyMjA3YTUxIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3NTEyN2EzZjMyOTc0NDEwNWUyZmJjMDc3MTkxYThlNWFjNDU5YjU5YzVlOTUwNDVjNGFiYWZkZGIyMjJkYmJkIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIwYTdhMzk2ZDhkMjZkNmIxZTVjYzBkNjZjODNiMjNjOWU2MDU4ZWI4NmRjY2E1MTg0MGZmYWRhMWYyMWEzYmNhIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiIzYjEwZWFmYjcxYjY5YmVlMjEzNjNhMTc5YjA0ZmRlZTI2N2U0ZmEyMGRlZWRmYTRiZmY5MGE1Y2I5YjY5MDA5In0"
+        }
+      ]
+    },
+    {
+      "id": "claim_4cabea7896864eaca40fb690cf481969",
+      "statement": "向量写入 Milvus，父子块及摘要写入 PostgreSQL。",
+      "evidence": [
+        {
+          "resource": "repo://app/services/parse_orchestrator.py#L431-L508",
+          "version": "repo-lines-v1:sha256:aa16eded09dc4d897992ca41138c2ef2deeca295625358e20f937a5a42d68ac5:eyJzZWxlY3RlZExpbmVDb3VudCI6NzgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0YjNmMjhkZWNmMzIzNDI0ZWU4ZDMzZTY5YjA0NjkwNjE1ZTQ2NzM4NTlmMDBhMjBhNWFiZDllYTYzYTZkZWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNkZjkxZTE3MTJlZmVlZGZkMWFlNzQ5NzkxZjMyYTM2OTEwYjRmYzAwODhmYzMzNjQ0ZDIyY2Y3OTA2MWU3OWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJlMzBiZDllYTczZWRmMWM2MTJiZTBmNGY1MTQ2Y2Q5ZTA1M2E5NmI4ZjllYzUwMzc0MTE0ZGI0NGFmYjBjMDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYyMzFlMWJiZmIwYjZiZjNlMzhiYmRjYTZiZTBhNTA4YmE1OWM0MWQxODNjOWRhYzI1MTdhOTA4NjczMzk1NDYifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-11-28T07:42:58.276Z"
+  }
+}

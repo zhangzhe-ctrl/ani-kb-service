@@ -1,0 +1,17 @@
+# 实现 Wiki 以源码、测试、配置、清单和迁移为依据。
+/docs/
+/.planning/
+/.superpowers/
+**/*.md
+**/*.mdx
+**/*.rst
+**/*.adoc
+!openwiki/**
+**/.env*
+**/*.pem
+**/*.key
+**/*.pb.go
+**/*_pb2.py
+**/*_pb2_grpc.py
+/.work/
+/.tools/
