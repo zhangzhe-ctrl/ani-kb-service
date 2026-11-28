@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:f5735297d37994ccafa20a15b90b2eb78d4b96373aafe946863660ebef8d9bb9",
+  "pageVersion": "sha256:b492ff5dd34e83de693242928492eff14af4e2476d81bb28c2329e78cea4a484",
   "claims": [
     {
-      "id": "claim_822da8dcde3145a4bbe14fb258c29afd",
-      "statement": "上传入口先检查 KB，向 KB 自有 RustFS bucket 签发 PUT URL。",
+      "id": "claim_a483798fa58a48f79a74ace2891eef75",
+      "statement": "上传 URL 先检查 KB 状态，再为 KB 自有 bucket 内文档分配预签 PUT URL。",
       "evidence": [
         {
           "resource": "repo://app/api/grpc_server.py#L949-L981",
@@ -13,8 +13,8 @@
       ]
     },
     {
-      "id": "claim_7f51bf0d09564d53981d2641b5450b21",
-      "statement": "CompleteDocumentUpload 检查对象结果并在首次提交事务中写文档、操作、审计和 outbox。",
+      "id": "claim_13940078d367457cb5fb2b66604ecc22",
+      "statement": "完成上传使用真实对象大小，首次受理事务一起写文档、审计、操作和 outbox。",
       "evidence": [
         {
           "resource": "repo://app/api/grpc_server.py#L1191-L1264",
@@ -27,42 +27,46 @@
       ]
     },
     {
-      "id": "claim_d84cb98e4a0d463f8b3600b7b920d98e",
-      "statement": "尚未发送的 outbox 事件先发布再标记，JetStream 分支等待发布确认。",
+      "id": "claim_4513d4e37bec4db89c17a4c9920bb6cb",
+      "statement": "解析物化图片到 RustFS，子块和摘要向量写 Milvus，块写 PostgreSQL。",
       "evidence": [
         {
-          "resource": "repo://app/outbox/dispatcher.py#L215-L300",
-          "version": "repo-lines-v1:sha256:3a842351a9e1ef498f171ed6f219e6b181ee1030cb35dcbdd94e375a5350e361:eyJzZWxlY3RlZExpbmVDb3VudCI6ODYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMxYzUzNWM3ZGI4NmEyNTUwYjIyMjZmNzE3MmEzZGVkOWNkOTRmNThiMDZhMjQ4NDNjZmYzMzIyZjMwOTk2OGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMDEwNWUwYTY4NTIxYzNkMzMyNjE1MzkwZTg1OWUzOWNmMjQxMjc0YTdkNzgxZDE5NmEzYWRhMDdiMTBmZDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ3ZTU4MGVlMjZlOThkM2U1Zjk5NzE0NDJiMDczNjE4ODFhMTMyYmQ0NjUxZDU0ODcxMjJjOTFiN2NhNDcxZGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI2OGQ5MmQwNmJiMTRkOTFjYTMzOTdjMDk5NDE0NTFhOTNjMzk5MDI2ODRhYmE1YjIyNTVmNGE4MWUwZmFjMTQifQ"
-        }
-      ]
-    },
-    {
-      "id": "claim_3f24d8626e6b446580378da96452ff4d",
-      "statement": "解析写入 Milvus 向量与 PostgreSQL 块后标记文档 ready，失败分支持久化 failed。",
-      "evidence": [
-        {
-          "resource": "repo://app/services/parse_orchestrator.py#L431-L535",
-          "version": "repo-lines-v1:sha256:b662f72791e68978437cf43f6c642fb177d1c173405b77a58a6800ca12a24666:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiJlNGIzZjI4ZGVjZjMyMzQyNGVlOGQzM2U2OWIwNDY5MDYxNWU0NjczODU5ZjAwYTIwYTVhYmQ5ZWE2M2E2ZGVmIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI4NWJlNmVjMGYyZTFiNzU3YmVkZTBlNzAyOTUyMzI1ZjQ2YWYzYWQwODdjZjA4YmE5OWMyMDg2ODUyZmM0MjUzIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIyZTMwYmQ5ZWE3M2VkZjFjNjEyYmUwZjRmNTE0NmNkOWUwNTNhOTZiOGY5ZWM1MDM3NDExNGRiNDRhZmIwYzAwIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI1Mjc3MzJmNDVhMzQ3ZDUwODM1MzZmYzJiOTc3ODcwZWJmZGEwOWFkMjQ1OWE4Yzg2YzIwYWM1MzU4NzQzN2FiIn0"
-        }
-      ]
-    },
-    {
-      "id": "claim_411216303370423e956d74f962dd5d2a",
-      "statement": "重建消费者先解析 embedding 端点并重建 Milvus collection，退出时尝试将 KB 恢复 active。",
-      "evidence": [
-        {
-          "resource": "repo://app/consumers/rebuild_consumer.py#L443-L520",
-          "version": "repo-lines-v1:sha256:996845d5165f51822945ae4e3c070f1bc0574064ea73dd9108b3cc6f83901851:eyJzZWxlY3RlZExpbmVDb3VudCI6NzgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFlOGU3NmZiMjdiNzljNmM0NTZkN2M5MjA3Y2Q0MDAxNzg3NjNiZWYzY2EyYmIyMWVhMGM0NzU4OTdjM2NkZjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQwMDEwNWUwYTY4NTIxYzNkMzMyNjE1MzkwZTg1OWUzOWNmMjQxMjc0YTdkNzgxZDE5NmEzYWRhMDdiMTBmZDciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM5NjMzMTFiY2QzYzhkNGE0ODEzZTgwNzZlZjM1M2NlZDM3YjViOWJiZTRiMThjMDQwOGM2MTBjMDhkOTU5M2YiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjIxNGQzMzcyNjg4ZjVhYjQzNmM4MjdkNTY2ZGFhNWI0MzkxN2I3YjFmZWYyMGE0MmQ5YTk2Y2E4ZGZiZWJjZmEifQ"
+          "resource": "repo://app/services/parse_orchestrator.py#L305-L337",
+          "version": "repo-lines-v1:sha256:7e538a36a4939258ab108abfa17f4331a9e400817e2741de8256f0d5af7a6419:eyJzZWxlY3RlZExpbmVDb3VudCI6MzMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgwYjU3ODBhMWRlMWY5YzRkYzRmM2FhYTNmYjYzZjlhZDE2MTgyMWZmZWRkMzBlNWQzNjhmOGFhZGZlM2Y1ZjkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg4MTk0NzVhMGIzMWE3NDYyNjFkMjE1ZWJlOWM3OTBkNzAxZjNiZWIzYjE3ODJjZDk0MTBmNDE2MzUxMzA5MTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFlZGM4OGJlOGRiYjBjNWE4OGIwOTUxNjJiMDA4NGM3ODBkM2FiNzJjMTkwYWQzMmU4OWI1N2E2NzIxYmIyMzkifQ"
         },
         {
-          "resource": "repo://app/consumers/rebuild_consumer.py#L606-L655",
-          "version": "repo-lines-v1:sha256:445d3a2c2acf50d91fcca4187e25236a7dbb14019a4fd98ad60221cad68f9932:eyJzZWxlY3RlZExpbmVDb3VudCI6NTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM3Mjc2ZDUyN2MzZDkwNmFkYzlhNWVkNWJjMjE4ZjZhMDVjN2E5ZjgxMDk4MDA4ZjU1Y2FmY2MzZmZiMDRmYzEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRmNjA0ZTFkOTI5ZjhlZTc5ZjdhNzUxNzFhOGZhMjI3NGQ5ZmU3MzY2NjkwOWI4YWE4MzRkMmVmMDhhMzVjM2MiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhjNzkyZTQ5ZDZlYWI1NmYwMWI5YmY1M2I0NmIwNTdjNzEwYmM5NjllY2IzYzg4ZTJkOGJjOGEwZmYyMDNhMzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjliYTNlZTQ4MTNjZmViZWQ1ZDU5OTY4OTAzYTUzNmJlYzA2YmU4NmRmMDZmMzM4ZjhhMWVhNTg1MmU3M2Q3NzgifQ"
+          "resource": "repo://app/services/parse_orchestrator.py#L431-L508",
+          "version": "repo-lines-v1:sha256:aa16eded09dc4d897992ca41138c2ef2deeca295625358e20f937a5a42d68ac5:eyJzZWxlY3RlZExpbmVDb3VudCI6NzgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImU0YjNmMjhkZWNmMzIzNDI0ZWU4ZDMzZTY5YjA0NjkwNjE1ZTQ2NzM4NTlmMDBhMjBhNWFiZDllYTYzYTZkZWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNkZjkxZTE3MTJlZmVlZGZkMWFlNzQ5NzkxZjMyYTM2OTEwYjRmYzAwODhmYzMzNjQ0ZDIyY2Y3OTA2MWU3OWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjJlMzBiZDllYTczZWRmMWM2MTJiZTBmNGY1MTQ2Y2Q5ZTA1M2E5NmI4ZjllYzUwMzc0MTE0ZGI0NGFmYjBjMDAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYyMzFlMWJiZmIwYjZiZjNlMzhiYmRjYTZiZTBhNTA4YmE1OWM0MWQxODNjOWRhYzI1MTdhOTA4NjczMzk1NDYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5432ca48a05342d5905d479bae4a669c",
+      "statement": "重解析清除旧错误、解析时间和计数，重新提交异步 parse。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L2852-L2966",
+          "version": "repo-lines-v1:sha256:a88ba32450979b329273615216b25129beb2591beb831ff123bd24bc19016bbd:eyJzZWxlY3RlZExpbmVDb3VudCI6MTE1LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIzMzAxMzA0OGUwZTcwNzg3YjI2MDE3NjcxM2EzMDIyOTEzMGMwZTE5ZjNiODlmM2YxMjA4MDAxYzQ4YzZlMWY4IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiI3NDY0MWZiYTM0YmFlYjFhNTIxZWY3YjRlODYwZjczYjcwZjY0NGU5ZDE1Y2E5NWE2ZWFjNTVhY2I1ZmMwOWY2IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIzMWMyYmIzMDM1MTdlYWY4OTRlY2EzOWQ2MDNjZDQwODNkMGNmMzEyYTMzYzdhZDI5Njg0OWIwOTlhYzFmNTNhIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI5NWQ3NDEwYjI5OGU1YjRlYmRkNTcyYzVhMjUxMDQ0YjIwNzQ5YWFjNGM3ZDdiMzMwZTU2YjVlMmZmYWIxMGUwIn0"
+        },
+        {
+          "resource": "repo://app/repositories/document.py#L314-L342",
+          "version": "repo-lines-v1:sha256:65f39044f2211cb64c3f31614d5ff123ff8dd21aebb4178b8a74ae5f6d1519cb:eyJzZWxlY3RlZExpbmVDb3VudCI6MjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjdhMGI0MDg4NzcxYTIxZmEyNTEwN2ZiOTZjZjVlZTE2MjMxNWM1M2FmYjA3ZGViZTQ2YmQxMTI0MjYwYWZmOTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZmMzQxOGVhNDI0YzA2NzA0YTIzMWExNzVhZjIxMDUzYWNiMzA4ZjViOGFhYmMzNmRkYjM5MTZiMzg2ZjAzNTgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE1NTlhMmEyNmFlOTljZjE3NTFmYWM0MGUxYTcxYzg2ZWY3ZTUwMzgyYjI4ZWNkY2VmYmU4YWYwMzU2MWM5YWYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjEzZTM2ZTM2OWMzZjlmOTIzODY1ZTZkYjg0YTY3MGQ5ZWI3ZTkxMDBjZmFkYTJiNmY0MjhjYjZhNmM4ZDEwZGQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0309d7c234a9462d9b098f151f2c306f",
+      "statement": "GetObjectURL 在校验自有 bucket 和 KB 前缀后，为租户范围内存在的 KB 签发 public-view GET。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L1029-L1098",
+          "version": "repo-lines-v1:sha256:dc2d3210e43283432e0a69771ee270e256bc844d3a4d54a93984711966d83ad4:eyJzZWxlY3RlZExpbmVDb3VudCI6NzAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUxNDA4MTA2OGE5NDZiYWZlYzAxODdmZjU4ZjllNWEwOGE3Yzg4YTUwOWQ5NjE5ODhmMTEwZmU4YzllODRlYWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlN2JjZDM2ZWY1M2I0NDUyM2U2NWU5OGQxOTQ0OTkzZTBmZjE3NDZmNTUzNmMxYTUxMTc0NmYzZTAxZTc1NmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImI4NDA1NDZlZjYwNzRjMWQxZjA0N2YxNjJmNDRmMjQ0YTc3NjgzMTk5ZjI2ZTgxZmFiOTdlOWU4OWZiM2U0NzAiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZlZDU4ZTg1MGNlYmI1ZDg0ZWQ5MjNmMDYxMGU3MmVhMzM0M2U2ZmI4MzRjMWUxNmI1NTIwNmVjZjk5YzhjYTQifQ"
         }
       ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T07:15:54.914Z"
+    "at": "2026-11-28T07:42:58.276Z"
   }
 }

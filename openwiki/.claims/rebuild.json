@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:b1936696f05135c39692381c8c287fd85d0ae9fd99a04cf961818912fc2a69ec",
+  "claims": [
+    {
+      "id": "claim_e607213dfa6e4986a49cdde5202030cb",
+      "statement": "整库重建在提交事务中进行 active 到 rebuilding 的条件更新，并记录审计、操作及 outbox。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L2997-L3132",
+          "version": "repo-lines-v1:sha256:9d686b90a890fc7c57ef4074c6a732c4cd68d89ec04b3396ea1c09b9f2eafa3b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTM2LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiIwNjRiYTFkNWI5ZDY2NGE2MGJkOWYzMDAzNzM3N2MyMTAwZTBiYmQwMmVlODY4YmVjMjU1Y2M0NDczOWMwNTQ0IiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiIwMWJhNDcxOWM4MGI2ZmU5MTFiMDkxYTdjMDUxMjRiNjRlZWVjZTk2NGUwOWMwNThlZjhmOTgwNWRhY2E1NDZiIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI0YTM3NTM4YjU1ODIxMjgwZGI1ODcyMGU2MjJiN2YzYzQ3MWFlMjEwOTdhM2VhZjhiYmNmMDFjMjFlNDc2Mjc2IiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiJlNWNhNjFkZmQyNmM4NDU1NjlmNTJlODNmNDU1YjA2MTdkOWM2MzMzMzk5NTA0ODNlZjg3NjE2MzdlM2M0ZDAwIn0"
+        }
+      ]
+    },
+    {
+      "id": "claim_5b8c564d36ad430e9d2bc3a82d0dc8cf",
+      "statement": "实际更新 embedding_model 或 chunk_size 会和配置修改一起受理重建。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L3647-L3721",
+          "version": "repo-lines-v1:sha256:fb4ecdfaaf147b510f77d65a1d0c5bbd98a8e63b094307ec5c075d458177d132:eyJzZWxlY3RlZExpbmVDb3VudCI6NzUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIyYjhmODgzMzhhYTBhMTlhMmNjZDJkNWYyMWJjZTc0MmFkOWYzZTliNjEyMTVmNzAzYTUyNmViNzY0M2RlZTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY5MzNhMDZlZDlmMTFjMDRiYWUwODAwOGY4ZWE0MDczOWNmNDNlYzJjYmFhZmVmMTMxNjExMDk3NmJjNjE2MjEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRkZGQ3ZDE4ZjgwMTI4OTMyM2Q2MTUxZTdmOWM3Y2E3OWRiYjNiODY1ZTNlNTI0ZDE2ODI1YjBjZWE0Njc3ZmUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjY2MzgyOGYzZTU3NzJhMTE0ZjkyZTU5YmYxM2Q4ZGMyNTIzYjRjOGM0ZTYxM2ZhNTZjMzZhMGI3YzZhMjYyN2MifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_3011ec6de4694b77a1b04707e2ae095e",
+      "statement": "重建的默认 consumer 并发为一，解析 embedding endpoint 后才重建 Milvus collection。",
+      "evidence": [
+        {
+          "resource": "repo://app/consumers/rebuild_consumer.py#L443-L527",
+          "version": "repo-lines-v1:sha256:4dcbbe9c9d62fd70f7e9ae1f6754e1f48563e4550cbc668a5af845b437be6d19:eyJzZWxlY3RlZExpbmVDb3VudCI6ODUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFlOGU3NmZiMjdiNzljNmM0NTZkN2M5MjA3Y2Q0MDAxNzg3NjNiZWYzY2EyYmIyMWVhMGM0NzU4OTdjM2NkZjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM1NDJkZDJlOTg0YjkwNzU5MDYzOGEyZjQ2MmE0YzlmZTFiYzNkMDk0ZDBiMDEwZDZlYTMwZDc5NDMxYTAwN2IiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM5NjMzMTFiY2QzYzhkNGE0ODEzZTgwNzZlZjM1M2NlZDM3YjViOWJiZTRiMThjMDQwOGM2MTBjMDhkOTU5M2YiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImU1NDRiNTY4N2E5MTEzNDRhY2FmOTM4ZGZkYTVkYmJhNzUzOWEzMGZmOWYzZDZlMDhlNTY3YWVjYjQ5ZDk3NDMifQ"
+        },
+        {
+          "resource": "repo://app/consumers/rebuild_consumer.py#L93-L104",
+          "version": "repo-lines-v1:sha256:72281d76596dfa004adc1ecd91b604fe4f41b3120477dfae069d24be9aeb2472:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFkYTQyNmIxY2RjMzViN2IyYjhlY2IzOGNhYjBiMzk2YzhkM2Y4ZDlhZWZhN2E4YjMwZWQ2OTBmN2YzOTM5NDAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjE0OWU0NzIyZmUxYWZlN2Q2YWIyY2I2YWM0YzJlODUxNjg3MTUwOGUyNWQwNzQyZWNmMmE3NGJhYjYwYzlmYzMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZiZmJjODQxZTA1MTkwMGNiZDg0YWQ3MTBkYmY0MmJhNGQ1M2FiYmNjMGY1MjdiOGFmOTA0M2FmYmYwNzMwZGEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_8e39f6667c574b729290652f93dc947c",
+      "statement": "重建任务退出时尝试恢复 KB 到 active，再按循环结果保存任务状态。",
+      "evidence": [
+        {
+          "resource": "repo://app/consumers/rebuild_consumer.py#L606-L655",
+          "version": "repo-lines-v1:sha256:445d3a2c2acf50d91fcca4187e25236a7dbb14019a4fd98ad60221cad68f9932:eyJzZWxlY3RlZExpbmVDb3VudCI6NTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM3Mjc2ZDUyN2MzZDkwNmFkYzlhNWVkNWJjMjE4ZjZhMDVjN2E5ZjgxMDk4MDA4ZjU1Y2FmY2MzZmZiMDRmYzEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImRmNjA0ZTFkOTI5ZjhlZTc5ZjdhNzUxNzFhOGZhMjI3NGQ5ZmU3MzY2NjkwOWI4YWE4MzRkMmVmMDhhMzVjM2MiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhjNzkyZTQ5ZDZlYWI1NmYwMWI5YmY1M2I0NmIwNTdjNzEwYmM5NjllY2IzYzg4ZTJkOGJjOGEwZmYyMDNhMzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjliYTNlZTQ4MTNjZmViZWQ1ZDU5OTY4OTAzYTUzNmJlYzA2YmU4NmRmMDZmMzM4ZjhhMWVhNTg1MmU3M2Q3NzgifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_53bb41840e6d4dcfb8bfe18fdc2e218f",
+      "statement": "重建循环的成功计数取决于调用是否正常返回，而解析器可写 failed 后正常返回。",
+      "evidence": [
+        {
+          "resource": "repo://app/consumers/rebuild_consumer.py#L584-L605",
+          "version": "repo-lines-v1:sha256:5b4e08bb26bf660b7d7facb60aeeb4a88154263b771934b12d0b699eca71b47d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZhMDYxODQ1MDU4NTYxMzhiMzgxZWE4YWEyYTNhYjkyMDdkMjc4ZjkyOGIzN2Q0MTY1NTZjODc2NmI4ZDY2MzgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZhZmI3NDIyNjAxYjZlMDBjZjQzN2YwNmExZDJkOTkzYWQwMGYxODg1NjZiYmY4ZjMyODZhMmE4YThjNTFhNTUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImYyNWMxYWMxZGRlNGVhZGExMWJmYzFlODcyMDgxMDY5OGI4MWUxOTM4NTRmZTg3NDVlN2NkNTQ5NGNlNTNmYzUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQ4OTgzMmQyMzg0NjA3NDIzZDU4Yjc2MDc5YmRmYWUzYTIyYzlmYjkxOTA5NDAwZDI3OGQyYzViZmRmMTIyMGYifQ"
+        },
+        {
+          "resource": "repo://app/services/parse_orchestrator.py#L517-L535",
+          "version": "repo-lines-v1:sha256:e7f23488e9d0ab7a0638bb056ca654fc92fb65632fa594ab6a85813800ee3e52:eyJzZWxlY3RlZExpbmVDb3VudCI6MTksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU1MDMyZTk2NGQwOTMyMzUxZTVkMTg1MjY5MjgxYjE3MWEzYTA5YjA4YjI4NmU2NjFlYTQ3MDMyM2M4MmViNGQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg1YmU2ZWMwZjJlMWI3NTdiZWRlMGU3MDI5NTIzMjVmNDZhZjNhZDA4N2NmMDhiYTk5YzIwODY4NTJmYzQyNTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQxNDBkMzg4ZWZhNTFkN2I2Y2VhN2E2ZjcyYTZlZGJmOTJlZmJlNzA0ZDc5Yjc1NzI4M2IyNTA1MGFkZjA5NWQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjUyNzczMmY0NWEzNDdkNTA4MzUzNmZjMmI5Nzc4NzBlYmZkYTA5YWQyNDU5YThjODZjMjBhYzUzNTg3NDM3YWIifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-11-28T07:42:58.276Z"
+  }
+}

@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "pageVersion": "sha256:528816f6ad120cbce4be0da6ea14640c42c6f806150e9b83e8762b6c428e82cf",
+  "pageVersion": "sha256:ad586f569b6e71109a45b3670da2e14e728efd4c5633d5547a5b555811051b1c",
   "claims": [
     {
-      "id": "claim_93ddd02e011846ee89ae03698198ee4f",
-      "statement": "KB 侧问答分别解析 embedding 和 chat 的 Inference endpoint，再把各自端点传给 orchestrator。",
+      "id": "claim_be900637ec7f41c1b103d879f92124ff",
+      "statement": "正常问答会分别解析嵌入和 chat 的 Inference endpoint，并将模型 canonical 名与 URL 传给 RAG 调用。",
       "evidence": [
         {
           "resource": "repo://app/api/grpc_server.py#L2479-L2510",
@@ -13,18 +13,28 @@
       ]
     },
     {
-      "id": "claim_24f0ff6aa7dc4d1ebd720a74d923f489",
-      "statement": "向量检索走 Milvus，关键词检索走 PostgreSQL，hybrid 用 RRF 并以最大向量相似度作为阈值判断输入。",
+      "id": "claim_0dcae6eebfc6445fac553a17b60eca65",
+      "statement": "向量检索使用 Milvus，关键词使用 PostgreSQL；hybrid 合并排名用 RRF。",
       "evidence": [
         {
-          "resource": "repo://app/services/retrieve_service.py#L157-L240",
-          "version": "repo-lines-v1:sha256:8881342beb96fae03b672cfbf0d397ed4a74d4b5d3971c58daf74ac8d0f24908:eyJzZWxlY3RlZExpbmVDb3VudCI6ODQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQzZjkwMjk1OWI4YWQxNDc0ODMzNGZhYjA4ODhiNmMxODNhMjY5MGNiYTcyYTE3Y2U1NTRmMzU3Zjc5ZGFlOWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI5NjBmNDU3MjBhN2Q0MjBjODhjOWNjMTFiYTUxOTU4OGJjNjRkMWQyZjBmZTU3NDY0OGIzMGZiNDgxZjNiN2QiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE3NWExODk1ZDZjZTg3NWM5ZTE1N2ZmZWIxMmU5NzAzNDNjZTM2YWQwYTM5MDQ0M2YwZjUyY2RiNmNmYjU2MTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI3NWM4NWJjMGFhMWE4MzhlYzVlZWRmMzZkMzIwM2ViYzZkZDM1YzQ4ZjE5YjI2ZjVmYzQwMjA1MGJiZGU5NDcifQ"
+          "resource": "repo://app/services/retrieve_service.py#L157-L214",
+          "version": "repo-lines-v1:sha256:8ef876787eddcbe61011a09a650af2178d1795cb510a390d2528d242778ec919:eyJzZWxlY3RlZExpbmVDb3VudCI6NTgsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQzZjkwMjk1OWI4YWQxNDc0ODMzNGZhYjA4ODhiNmMxODNhMjY5MGNiYTcyYTE3Y2U1NTRmMzU3Zjc5ZGFlOWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImNlMDRlMzQ0M2IwY2I2NjU0Y2IyNzM0MGRiZmQwM2EzYjU4ZTJkYTkzZDIwYzIxYWVlYTk4OGVmZjA0ZWQ2MTYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImE3NWExODk1ZDZjZTg3NWM5ZTE1N2ZmZWIxMmU5NzAzNDNjZTM2YWQwYTM5MDQ0M2YwZjUyY2RiNmNmYjU2MTEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYwYTUzZDc3OTdlMTRlODMyZjk2YTc0NDBkZWIwN2ExMmI5ZGRjZjJkYzc1OWNkNzhjZTBjNmJiMGFhNGI2YjUifQ"
         }
       ]
     },
     {
-      "id": "claim_cf604bd3c2eb4529a6d4c74a6fa3c9f5",
-      "statement": "没有命中或分数低于阈值时，同步和流式问答都跳过模型生成并返回零用量。",
+      "id": "claim_cb22e690289b48159b956bef242c666f",
+      "statement": "检索结果被父块回填和去重；用于混合模式过滤的 max_score 取向量分，不使用 RRF 分。",
+      "evidence": [
+        {
+          "resource": "repo://app/services/retrieve_service.py#L216-L240",
+          "version": "repo-lines-v1:sha256:86093724f3c746e42946821510e7792efe35d99c9336298574e15703ed214d7d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUxZWY0YjU4ZGNhYWU2OGMxNjViYzU4NzAzYjc4YzQ2ZmY1MzFkNjMxNTFiYmIxNjg5NmE4M2E2NmQ2ZDA2N2MiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI5NjBmNDU3MjBhN2Q0MjBjODhjOWNjMTFiYTUxOTU4OGJjNjRkMWQyZjBmZTU3NDY0OGIzMGZiNDgxZjNiN2QiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjFkNmYzMzhhNjNmYjEyZDc5M2U0YTkyYjQxMjI3ZWNlOTExMjgzZDFmNDYyZmJjMWJjMjBiNDMyZmZjYzA0MzYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI3NWM4NWJjMGFhMWE4MzhlYzVlZWRmMzZkMzIwM2ViYzZkZDM1YzQ4ZjE5YjI2ZjVmYzQwMjA1MGJiZGU5NDcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7475ae8afbf74988a0882b9a43397e28",
+      "statement": "无结果和低于阈值两种路径不触发生成，返回零模型用量。",
       "evidence": [
         {
           "resource": "repo://app/services/query_orchestrator.py#L150-L200",
@@ -37,28 +47,18 @@
       ]
     },
     {
-      "id": "claim_1cc65ca005484284bf96fb8755d38ecc",
-      "statement": "流式 Retrieve 发送 token、sources 和 done，内部无结果事件映射为含固定提示文本的 token。",
+      "id": "claim_d07e1defef88459792fa74402faeda57",
+      "statement": "流式无结果提示映射到普通 token 事件，正常流最后发送 sources 与 done。",
       "evidence": [
         {
           "resource": "repo://app/api/grpc_server.py#L2118-L2154",
           "version": "repo-lines-v1:sha256:3e1d5dedfa6410705544f0012af27af85a89b5e2d2aecbb196fa0584950247fc:eyJzZWxlY3RlZExpbmVDb3VudCI6MzcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImI2ODhkYThjNWM5ZTdiOTM2NDRiY2RmYzQ3ZDMxMmVhYjkwYzBlY2Q3YmYxMzM4MTZjZmFhNDRlYzMzMzA3MjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUxMDM0ODFjNTdkMGYwZGMwZjc2Y2QyY2M4YjM2MDRjNGU4Mjk2ZGE0MTIyYWRkMTllODE3NDVkYzdlMzMxYTYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI0MmQ3NWVjZmU1OWI4MmUxYWZhNDgxNGJmNTkwNmM4Mjk5NGJhZmIwM2ZjNDkwYTA5YzJlODBkMTQ1ZmNiOTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNiMzA5ZDJmNTQ1YzdiZTcxNGZhMzU0MWVjOTJmNDNjYmY3OGUyMmYzZTYyOTdmMDEwYmMzMTg4NjZmMDZmMjYifQ"
         }
       ]
-    },
-    {
-      "id": "claim_05892433a72c484e8127fb5a5bcb21ae",
-      "statement": "会话历史优先使用 Valkey，缓存无记录时查 PostgreSQL。",
-      "evidence": [
-        {
-          "resource": "repo://app/api/grpc_server.py#L2401-L2426",
-          "version": "repo-lines-v1:sha256:66b01ee3223037874cb45a2254b60dc331bcfa990723545ab896d5d68a6fb20d:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhhMmRkYWMwMmM5YzdiMGIxODIxYmMyY2UzMjRmMzM0ZWI0NDkzMGI5Mzg3MTU0ODY5NTcyMmRkNzcwMmI2YWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZiMWJmOTJmNWMwNDFkN2FkNzcxNGUwMDM5ZGI5NzBjMmU4ZDViY2ZmZjFmN2RiMTIwY2YzNDkzODJmNWNlY2IiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVlNjNhOTBjMTVlYjkwZDM5OTdmYjk2ZGFjMTE3ODZkN2Q5Y2E3ODI1Mzk1ZDE1OGZmZDRmOTk2MDU0OTVhMDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImVkODk5ZTlkZDNhNGRlNDM2ZWE1OTFjMmYyZmNjNDcwZjk4ZDA3NzRlMWIyZmIyNjliZGIyMDYwNGY2MzRmNzcifQ"
-        }
-      ]
     }
   ],
   "verification": {
     "by": "openwiki/0.9.0",
-    "at": "2026-11-28T07:15:54.914Z"
+    "at": "2026-11-28T07:42:58.276Z"
   }
 }
