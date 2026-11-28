@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:82140b30e2966bf87f9105da63d2fcbee98b9572ddee22de77096712494e42a7",
+  "claims": [
+    {
+      "id": "claim_abce6d06025945799006cb0d84d8613d",
+      "statement": "知识库及文档、会话与消息由 PostgreSQL 表保存。",
+      "evidence": [
+        {
+          "resource": "repo://migrations/011_kb_b_layer_tables_baseline.sql#L46-L134",
+          "version": "repo-lines-v1:sha256:ad09ccb72993cab68ede74736a04fa5637c4d684573037931e18bcb1e4fd7508:eyJzZWxlY3RlZExpbmVDb3VudCI6ODksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJlZjU3Njg4ZGU4NTk4NTAwYjZmMjY1ODFkNTc4MTEyZGExMWMwNWQ4Y2EyMGE1MWM3OGRlYTgwYTA5OWM2ODIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjgwNjA3NjkzZTdjMjdmNWQyOGRhYmY5YjQ0MmMyZDUxYTJjZGVhNDkwMzk2NTI1NGVkMTYxMjk3NWMxNWVlNDkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjNmZTg3ZTBjMDE3M2Q1NjVmNjVkMTI1MGFiYTBmNWVhM2U5YmNjN2E5OTY2ODM0NDMyMGUyMDJiNmMxNWZhMTIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImI3OWI4Y2I0Njk3YzAxODVmYTcwNjNkZTVlNDA0YzQ5NzE0NGQyZDAxYzhlYjExMjZiOThmNTBhYTNhM2EyZGMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_38e8588e09914a4da88024d9bc6df3bd",
+      "statement": "迁移 012 关闭 KB 数据表的 RLS，实际仓储使用显式 tenant_id 查询与组合关联。",
+      "evidence": [
+        {
+          "resource": "repo://app/repositories/knowledge_base.py#L104-L132",
+          "version": "repo-lines-v1:sha256:f3d5a32a134fb8a3d3220d80f07b248db4699694e87cd2690d9313709ce9c2d4:eyJzZWxlY3RlZExpbmVDb3VudCI6MjksImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE2NTk0ZTkzMTYzZTg2MTIwYjM1ZTcxM2FjYjAwNDQ3MTZkMjUxZmQ0YThlNDBiOTE4NmFiZmYyYmVkNTY0MTQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjllMmQxZWFmNTNhOGZkNTUwMjQ2ZjUxOTcwNDcxNDIyODRmNmMwNmM4MDAyYzQyZWMxMjk3ODNiMDFjNTE3MzUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImIzZGYyYWNmMDZlOGMzZjAzYzcxMzVjNmU4YWM1YTljYTU0MzJhYmUwNmE3NGFjYTBmZGQ5YTUzYTAwOGY5ODciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY2YWNhNjdkMGNhZmRmZTc4ZDkzOGM3NzYzMGZhYmZlNGU2MDA0Y2E0M2M1YWEzYzFkODc2MTc0MTk4NWZmYTgifQ"
+        },
+        {
+          "resource": "repo://migrations/012_kb_explicit_tenant_isolation.sql#L61-L140",
+          "version": "repo-lines-v1:sha256:695bc1c3e1bf1900b408f3606473efa16a5a9371b7fab03774c9b46c4c71372f:eyJzZWxlY3RlZExpbmVDb3VudCI6ODAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjBkMzEyNjI4NmQyZmY0MzAzNDczN2M4ZjhmNDE0ZTE0Zjg1ZGU5YWJhZGE3NWZhNGNiMmVkMzgwZDk1YmJkZDgiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJhZDRhMWU2N2QxNjNiZDE3NWRjMDg3ZGZlZjg0ZDk0MDkwNGIxMTJmMmY0MTVlN2I0YjZlZDhkZGYyMDIyNmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ3ZWZkMzkwMTMyYTczMjk2NDdkMzVkMGI0Zjk3NDk4MjQ0OTdjMWUxYjAzOTM2OTYyMGYxODI3ZWI4NjQ2NDgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImFkYTA4NDNhNDIyMzE0M2I2ZmU0NmY1YTZkNGYxYTdlNTE2MTcxNDRiZGVlYTI3MzJlM2JiNTIxNDJjNzVhYzEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_80912d5c647449f6bc30b75e2b08cb62",
+      "statement": "遗留名 set_tenant_context 的函数校验租户 UUID，其实现没有执行 SQL。",
+      "evidence": [
+        {
+          "resource": "repo://app/repositories/rls.py#L24-L43",
+          "version": "repo-lines-v1:sha256:a704b30f08bb02595e8abb1285735179bc0b217bc7db06eba8487fddc126813f:eyJzZWxlY3RlZExpbmVDb3VudCI6MjAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJiNTAzMmI3ZmI4N2UxYjExYzVmMjk2OTdkYmIyZDgxYTRjNTkxNjRiOWVlZTBiMGRjOTQ1NjFmZWM5YmM1M2MiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI4ZjQ5ZDBjOTdjZmE1ZjNmNDI0MWRiZWNjMmY2ZWY5Mjc0YjZiNTM3ODBiYTcyMzkyODg5OWExOGJlZDk4YjIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjVjODAwZmJiYzViNWU4MzZmMjY1MzI1OGQ1ZGM0MjAwOWE1ZGJjY2NkMjlhZjE5MTQyYmY3ZmMxMmIyNjc4NmIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_af1c2fcdd2a346edbe885aa88bd5aaa9",
+      "statement": "没有权限行的 KB 读取 public_read=false 和空名单，更新时 UPSERT 保留租户条件。",
+      "evidence": [
+        {
+          "resource": "repo://app/repositories/permission.py#L19-L84",
+          "version": "repo-lines-v1:sha256:e7a69e9c5ecb85972bf8ec602b1b5266afafee7f2328c06ba9e71dc20f042a3f:eyJzZWxlY3RlZExpbmVDb3VudCI6NjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjZjNGI0NDM0MmRkMjBkOTBjOGEyZTNmZmI3Y2I4MjY2N2Q1OTRiYTMyNTYyODgyNTJkNTk3MDgzZWE2ODJjM2EiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMwYzFmMTg4ZjE0MmVkN2E4MjQ2ODBiMjA3MTcyYzU1MTliYzYxNGE0OGZkYTdjZjE2N2VkYjhkZGY3OTk1NmMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImViM2E4NTQwN2M0YzhjNzhhZWUyMmE2OGZhNjBmZjgzMGQyMjEyYjU2YWE5ZWUwNzZhOWM0MThjMWIzNmUyMTYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_07ab8201cc754eb5b23ea87ce0c4de12",
+      "statement": "实际改变 embedding_model 或 chunk_size 会在配置事务中提交一次重建。",
+      "evidence": [
+        {
+          "resource": "repo://app/api/grpc_server.py#L3647-L3667",
+          "version": "repo-lines-v1:sha256:077dac1aaed895a30b963c5aa18c75997c3232f083406cac8084b4bc6bbf3a50:eyJzZWxlY3RlZExpbmVDb3VudCI6MjEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIyYjhmODgzMzhhYTBhMTlhMmNjZDJkNWYyMWJjZTc0MmFkOWYzZTliNjEyMTVmNzAzYTUyNmViNzY0M2RlZTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVlMTc5MTEwMTZhZjg4MzIyNWY0ZjgxMDA0N2ZhMjg2ZTQ1MDY4OWRkZmE2OWIxZWZlN2RkODdmYjI1M2Q1YjUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImRkZGQ3ZDE4ZjgwMTI4OTMyM2Q2MTUxZTdmOWM3Y2E3OWRiYjNiODY1ZTNlNTI0ZDE2ODI1YjBjZWE0Njc3ZmUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQzOThiNGY3MThlNzQwMGY5ZDdhZTg0MWEwZjllNGIxYzA5OGNmZWRlZmM1YmE3YjhiZWEzNTNiM2FiZTEyNTgifQ"
+        },
+        {
+          "resource": "repo://app/api/grpc_server.py#L3690-L3721",
+          "version": "repo-lines-v1:sha256:6a8938541e743bb64f621c410665a93dfed7c549ae2d82bfbe6497f162b3e4b2:eyJzZWxlY3RlZExpbmVDb3VudCI6MzIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUxMWY1ZGZmNjkzYjk3Y2FkZjRiY2IyZmY4MjZhMGI0ZTFkY2QyOWU0ODNkMjE1ZmJiZTc4Y2RmOGYzMDgwYmQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY5MzNhMDZlZDlmMTFjMDRiYWUwODAwOGY4ZWE0MDczOWNmNDNlYzJjYmFhZmVmMTMxNjExMDk3NmJjNjE2MjEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjM2M2M2NjViNzMxMjMyN2FiNzE5MzU1ZmM3YTE4NjZlNmEzZGMzZGVhYTA0MTFkZTE2NWNmY2ZkZTg2N2Y0NDkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjY2MzgyOGYzZTU3NzJhMTE0ZjkyZTU5YmYxM2Q4ZGMyNTIzYjRjOGM0ZTYxM2ZhNTZjMzZhMGI3YzZhMjYyN2MifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-11-28T07:15:54.914Z"
+  }
+}

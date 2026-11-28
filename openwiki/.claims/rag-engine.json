@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:360533e6cc01df67f0088cee4be3df3135b55edeca7b97cd7df1210b5c8f2bee",
+  "claims": [
+    {
+      "id": "claim_159df21202384e79b1e69ed0c3a787e7",
+      "statement": "RAG Engine Parse 将下载 URL 写临时文件，解析并返回父块、子块与图片结果后清理临时文件。",
+      "evidence": [
+        {
+          "resource": "repo://rag-engine/app/grpc/server.py#L164-L264",
+          "version": "repo-lines-v1:sha256:17c1a3a405c26252df112c567f36fbec0ea2d464b3cef84dd0dffa6a5d6c460b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAxLCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI4Yzk5ODk3ZDQ4MWNmZjBhOTIxMmRmYjFkY2EzNzEyOGY4YTJiNWI5NmY0ZTI0MDA5MjYzNWRkMGNhOTk2MDQwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJlMDM3N2M5NjhkMzEwZDM3ZDQ0NGU2ZjM0YjVhZWE0YzI2YjMyYjFhZDQ0ZWM4MzhlMzRmZjVhYTNiZjAyMWUxIiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiIxODRjZDFiOTg1ZWRiOWNiMmU0ZjVlODY4MWMzY2QxN2Y2NjExZmJmYTk2NTRmOGJjM2YwNGM3Yjc2OGIyODRiIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI0MDdkMWUyMjM0Yzk5NmJmZmVhYjFmYTA0ODBmNTA0ZGRkNDMyNWQyNDYyMWU4YjI5YWIyNjZiNmI0MWI4MTQ2In0"
+        }
+      ]
+    },
+    {
+      "id": "claim_9da3b4aababb4b95a47b365f4fec3fb8",
+      "statement": "RAG Engine PDF 文本用 PyMuPDF，Markdown/TXT 直读，Office 文档走 DoclingReader。",
+      "evidence": [
+        {
+          "resource": "repo://rag-engine/app/services/parse_service.py#L383-L438",
+          "version": "repo-lines-v1:sha256:87f296badd93169d9815079e564a03f6c7020933d5ef91a420601a12e8386d2f:eyJzZWxlY3RlZExpbmVDb3VudCI6NTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFlNmU5YjQxOTM0ZWQ2NDJhODA2YTNlZGFkYmRhOTY5MzY5YjRjNTQ1MWRhNGI2YjU5OTg2MDk0OWNmOGZjODIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVkMmFlNTNjYWYxMTNiOTFlZGVjZGJhYTBhMzg2MDViYjE0MDRhMDZmZmVmMmE5MTU3NmEzOTNiZmIxODZmYzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjkwMTQyM2Y0OTBhZDZkMGVhZjg3YTliMjFiODg0MDYxN2RiNjA2Y2JmOGFhODliMzA0NTlkZGU2N2MzMDIyMjIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU4MzJjMmJhMjNiYjBlZWIxZTkzNDlmZDA5NTRiZWMwYjVjMjVlMWViY2I0ZTFjMDg3OWMyZDc2NDI4YTE5YTYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9278ab8a727c4884b5f24c3036230898",
+      "statement": "Embed 的空输入批量直接返回空结果，非空批要求 runtime_endpoint，并返回展平向量与维度。",
+      "evidence": [
+        {
+          "resource": "repo://rag-engine/app/grpc/server.py#L268-L324",
+          "version": "repo-lines-v1:sha256:452cfe08c423d7e60f44c77503604940b7152fb75132d591387bde67296320f0:eyJzZWxlY3RlZExpbmVDb3VudCI6NTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFkNjBiN2QzNjM3YWQ5MmY4NDgwYTI3OGQxZThmMWY1ZDJhMzU4YjgzZWI1Nzk0MTJmZGMwYWZlMTBhMDZjMDEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU5MDlhNTNhNjE4ZDAyOGUxZDMwMDBjMGE3YWJjZWVjYmU1ZmIzN2Y0ZTUxMWVmZTQ2NjQzZmFkNmU2Njg3MmYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQwN2QxZTIyMzRjOTk2YmZmZWFiMWZhMDQ4MGY1MDRkZGQ0MzI1ZDI0NjIxZThiMjlhYjI2NmI2YjQxYjgxNDYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc1ZDdlMGRkODljMjUzNTBhNDM1NzVjNTdhZTA3N2NkMmQ2YzA1MjE3YmVjMDJiODA3MmE1YzY2NWRkZjdmNzQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7cc1e706836c49869e80eb6bbfbc3e26",
+      "statement": "Generate 与 GenerateStream 强制使用请求里的 runtime_endpoint，Generate 区分参数、超时和后端不可用。",
+      "evidence": [
+        {
+          "resource": "repo://rag-engine/app/grpc/server.py#L328-L410",
+          "version": "repo-lines-v1:sha256:b1d01c351c07c4d793fb176c14dbe6ba5c7e85fa28d16b8cd79d5889a4c8dd9d:eyJzZWxlY3RlZExpbmVDb3VudCI6ODMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEyMzkyNDZjNGE2ZDVhOGY3YjIyODE3NjUyN2FlOGJkNmY5ZGUzNzBlYzM3MGJlNTM4NTRiYjM1OTg5ZDI0NWQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY0MjFhZWU3YzY0MmYzZWM4ODAwMjQ4MWNhYTliMzNkMzU5N2UyOGQ0OTYxNTAzZjNjOTdhMDUyNTE5YzljZjIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijc1ZDdlMGRkODljMjUzNTBhNDM1NzVjNTdhZTA3N2NkMmQ2YzA1MjE3YmVjMDJiODA3MmE1YzY2NWRkZjdmNzQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjA1OWRkNGE3ZDQ1YzViYTQzYjY3M2M1MTZlNzc4YjE1NmVlOTMxN2JhM2Q2YTQ1NzJmMzQ5YjI0NWUwZDMzNTMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_76da902672924306bad6de760413e5f0",
+      "statement": "ChunkService 对表格可保留表格父块并产生相应的数据行子块。",
+      "evidence": [
+        {
+          "resource": "repo://rag-engine/app/services/chunk_service.py#L473-L539",
+          "version": "repo-lines-v1:sha256:7ed800699013300fa1315ac446064752ea4c7adef2658142687dccee84664bb3:eyJzZWxlY3RlZExpbmVDb3VudCI6NjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFiOWQ1ZmJmODAzOWVjMDFmODVjNzEzMGE1OTU4NjI4NWFlNThjNTI1NmZlNTBlMmM2NzViOTI5ZWVmMDVkNjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNjZmZlZjIxMzU2ZmFhNzhhYmY0OTYxMDA4MzI4NWIyOTRjNTlmZDFmYzA3ZTliNmI5NWZjZmRiYTc2NDM2ODgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjE5MGU3OTkwNDU5YmMzNjhlYjAwMjM1Y2FjZWM4YzkxZjdkM2YwYmM4YmI0MjRjMGU4NDdiMjRlYTczMzllM2MiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYxZTE5OGZlYWVjZTc1MjljMmZhMjViZDlhMGJkYzRiYjI4MzUyZDgwNmI0OWQxNGVjZWI4NTk0OTJlNzA0MTcifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-11-28T07:15:54.914Z"
+  }
+}

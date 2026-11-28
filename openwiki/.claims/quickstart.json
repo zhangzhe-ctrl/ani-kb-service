@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:b5b598d3ae23201ddc2e16880123bfea12b6a26dd3a801c1406525d08b1148d5",
+  "claims": [
+    {
+      "id": "claim_763dd666fe204712b0fd91424c2f80c3",
+      "statement": "KBService 提供知识库、文档、同步及流式问答、权限与操作 RPC。",
+      "evidence": [
+        {
+          "resource": "repo://proto/kb/v1/kb_service.proto#L13-L119",
+          "version": "repo-lines-v1:sha256:303d0cefaa111023f9f6c1f8a6dd7736c5859fb4072aa0fccfa76692697fb0ea:eyJzZWxlY3RlZExpbmVDb3VudCI6MTA3LCJmaXJzdFNlbGVjdGVkTGluZUhhc2giOiI2MWU4MzZkZjJkZWI4OTM1MDNlMTVlODg4MzViYzA3Zjk5YmY5ODI2OWZlMDBlYTk5ZmE1YThmM2JiYTA2NWMwIiwibGFzdFNlbGVjdGVkTGluZUhhc2giOiJhNDVmMGM2YTk3NzIyOWU4NjZhNjViMWNjYTFmY2M4ODg4YTJjMmRlZjE5ZDFiY2Y3OGE3YWFkYjYzMjNlNTk5IiwicHJlY2VkaW5nQ29udGV4dExpbmVDb3VudCI6MywicHJlY2VkaW5nQ29udGV4dEhhc2giOiI0NzE1ODNiODUxYzQ0ODYzNTA5ZTFkN2MxZTFkNWM4MTJkODQwYmYzMjViNzc3ZjFlNWU3N2I0YzA0ZWQ4MGZhIiwiZm9sbG93aW5nQ29udGV4dExpbmVDb3VudCI6MywiZm9sbG93aW5nQ29udGV4dEhhc2giOiI2OGZmMDE3MGJkMDkzZjc1ZTUxMGJjYmU4NjdmZGYwZjRhOGNjOTczMTQwYjBhMTFjOGRhZGVkNDEwNzg0OGI0In0"
+        }
+      ]
+    },
+    {
+      "id": "claim_810c2c463b7d4d558a51d479a3b3b9dd",
+      "statement": "KB 与独立部署的 rag-engine 通过 Parse、Embed、Generate 和 GenerateStream 的 gRPC 契约协作。",
+      "evidence": [
+        {
+          "resource": "repo://deploy/kubernetes/kb.yaml.template#L183-L233",
+          "version": "repo-lines-v1:sha256:6b19dfe0ebd1142f3bffc532d01b860e4e3b4cf9977c15a0d055f77e26367f13:eyJzZWxlY3RlZExpbmVDb3VudCI6NTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjJlMTUyNTlhYTJkOTc4ZjdhZmZiZjIwMDA5NDVjOTcyZWJmMGJlZWQwZTJkY2I3YjBjNDkwZWUzMzg3MWYxMjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjE5NjAwYjY0ZDVjY2ZkY2JjMzgwYTI5NGVjMDk5N2Y2MzFkMmY1NDViYjViZDMyOWE4MDE5ZGYzOWVmZGU2ZDYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJmMWRmYmQ2YzA0MGJjNTI4YWRiZDM3N2MxYTYwNWQ2Yzk5ZThkMDY3MGI0NTI1OWZhMmFlNDI0NzgwYWUxZWEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjgyYTA0NmI5MDBlYjk4NzViNDBmYjlkYzdjNmNjYzE1NDdmNDM5NTQwMzI5MTgzYWM2MDg5YzM1ZDMxNDk0MWUifQ"
+        },
+        {
+          "resource": "repo://proto/rag/v1/rag.proto#L21-L36",
+          "version": "repo-lines-v1:sha256:e6656454d6b7f298a25a1d2a1316da71867cae2f94b370357c04c8a5f1f1c429:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVmMzA4OTQzZDczM2YxNmQxZDRiOTc2ZGRhMDRhZDE2NDdmMzAxMmU5OTYwNmVkMjM5MzJjOWVmMWFiNTBkNjciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY5NWQ5MDhjY2VmOGI5ZTQ5M2ZiNTZlMjc5M2U4NDhhNmU0YmVhMzQxZGYwMjNlMzA3YTZlZTEyODQ1OTE4NzciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM0M2JlMmZkYTQxZjAyMDFlZmM2NDI3OGEwYjg3OWFhYmVhZDY2ZmJhNTRkMTEyNTdlMzE5ZmRhZjhkN2ZiYjkifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-11-28T07:15:54.914Z"
+  }
+}

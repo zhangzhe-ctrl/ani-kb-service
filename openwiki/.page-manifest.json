@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "pages": {
+    "/openwiki/data.md": {
+      "pageVersion": "sha256:82140b30e2966bf87f9105da63d2fcbee98b9572ddee22de77096712494e42a7",
+      "completedBy": "codex",
+      "completedRunId": "63304a1e-dfde-4212-8eef-2fcfd018bb80",
+      "gitHead": "9f0b4b920d2fe4d691196beca1d68081f7661d55",
+      "sourceFingerprint": "sha256:5c75b509f781f18664681c16f9941c7796826b868029f4205aa25d601ac66bfe"
+    },
+    "/openwiki/ingestion.md": {
+      "pageVersion": "sha256:f5735297d37994ccafa20a15b90b2eb78d4b96373aafe946863660ebef8d9bb9",
+      "completedBy": "codex",
+      "completedRunId": "63304a1e-dfde-4212-8eef-2fcfd018bb80",
+      "gitHead": "9f0b4b920d2fe4d691196beca1d68081f7661d55",
+      "sourceFingerprint": "sha256:5c75b509f781f18664681c16f9941c7796826b868029f4205aa25d601ac66bfe"
+    },
+    "/openwiki/query.md": {
+      "pageVersion": "sha256:528816f6ad120cbce4be0da6ea14640c42c6f806150e9b83e8762b6c428e82cf",
+      "completedBy": "codex",
+      "completedRunId": "63304a1e-dfde-4212-8eef-2fcfd018bb80",
+      "gitHead": "9f0b4b920d2fe4d691196beca1d68081f7661d55",
+      "sourceFingerprint": "sha256:5c75b509f781f18664681c16f9941c7796826b868029f4205aa25d601ac66bfe"
+    },
+    "/openwiki/quickstart.md": {
+      "pageVersion": "sha256:b5b598d3ae23201ddc2e16880123bfea12b6a26dd3a801c1406525d08b1148d5",
+      "completedBy": "codex",
+      "completedRunId": "63304a1e-dfde-4212-8eef-2fcfd018bb80",
+      "gitHead": "9f0b4b920d2fe4d691196beca1d68081f7661d55",
+      "sourceFingerprint": "sha256:5c75b509f781f18664681c16f9941c7796826b868029f4205aa25d601ac66bfe"
+    },
+    "/openwiki/rag-engine.md": {
+      "pageVersion": "sha256:360533e6cc01df67f0088cee4be3df3135b55edeca7b97cd7df1210b5c8f2bee",
+      "completedBy": "codex",
+      "completedRunId": "63304a1e-dfde-4212-8eef-2fcfd018bb80",
+      "gitHead": "9f0b4b920d2fe4d691196beca1d68081f7661d55",
+      "sourceFingerprint": "sha256:5c75b509f781f18664681c16f9941c7796826b868029f4205aa25d601ac66bfe"
+    },
+    "/openwiki/runtime.md": {
+      "pageVersion": "sha256:5bebd0136991b2af608e61c76104806d975abd404b8eb039a85ecca45af91099",
+      "completedBy": "codex",
+      "completedRunId": "63304a1e-dfde-4212-8eef-2fcfd018bb80",
+      "gitHead": "9f0b4b920d2fe4d691196beca1d68081f7661d55",
+      "sourceFingerprint": "sha256:5c75b509f781f18664681c16f9941c7796826b868029f4205aa25d601ac66bfe"
+    }
+  }
+}
