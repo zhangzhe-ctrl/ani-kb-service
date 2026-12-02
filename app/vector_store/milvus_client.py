@@ -150,6 +150,19 @@ class MilvusVectorStore:
 
     # ── collection 生命周期（CreateKB 建 / DeleteKB 删 / rebuild 重建）──────
 
+    async def has_collection(self, *, name: str) -> bool:
+        """Read-only existence probe used by the S3 disposition inventory.
+
+        Never creates or alters a collection; a probe failure is surfaced as
+        VectorStoreError so the caller can report unknown instead of treating
+        an unreachable backend as an empty target.
+        """
+        client = self._get_client()
+        try:
+            return bool(await client.has_collection(name))
+        except Exception as exc:
+            raise VectorStoreError(f"has_collection {name} failed: {exc}") from exc
+
     async def create_collection(self, *, name: str, dim: int, metric: str = "COSINE") -> None:
         """CreateKB：建 `kb_{kb_id}` collection（schema 维度与 embedding 对齐）。
 

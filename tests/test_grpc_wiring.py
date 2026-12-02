@@ -588,8 +588,9 @@ def test_create_kb_same_key_replays_recorded_result():
                     "result": recorded_row,
                 }
             if "FROM knowledge_bases" in sql:
-                # replay guard: the recorded KB is still alive
-                return {"id": uuid.UUID(recorded_kb_id), "status": "active"}
+                # replay guard: the recorded KB is still alive (the servicer
+                # returns the live row, not the stale JSONB snapshot)
+                return dict(recorded_row)
             return None
 
         async def fetch(self, sql, *args):

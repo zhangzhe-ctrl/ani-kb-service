@@ -297,6 +297,20 @@ class RustfsObjectStore:
             "last_modified": stat.last_modified,
         }
 
+    async def list_object_names(self, *, prefix: str) -> list[str]:
+        """Read-only object-name inventory for the S3 disposition precheck.
+
+        Uses the same complete recursive listing as remove_objects_by_prefix
+        (all keys under the exact kb_id prefix); a failure raises
+        ObjectStoreError so the caller reports unknown instead of an empty
+        asset set.
+        """
+        client = self._get_internal_client()
+        try:
+            return await asyncio.to_thread(self._list_object_names, client, prefix)
+        except Exception as exc:
+            raise ObjectStoreError(f"list {self._bucket}/{prefix} failed: {exc}") from exc
+
     # ── 生命周期：删除清理（ADR §D1-删除）─────────────────────────────
 
     async def remove_object(self, *, key: str) -> bool:

@@ -69,9 +69,10 @@ async def list_undispatched(
     rows = await conn.fetch(
         """
         SELECT id, aggregate_type, aggregate_id, event_type, tenant_id,
-               payload, published, published_at, created_at
+               payload, published, published_at, cancelled_at, created_at
           FROM kb_outbox_events
          WHERE published = FALSE
+           AND cancelled_at IS NULL
          ORDER BY created_at ASC
          LIMIT $1
         """,
@@ -89,7 +90,8 @@ async def count_undispatched(conn: asyncpg.Connection) -> int:
     dispatcher owns this read (same semantics as list_undispatched).
     """
     row = await conn.fetchval(
-        "SELECT COUNT(*) FROM kb_outbox_events WHERE published = FALSE"
+        "SELECT COUNT(*) FROM kb_outbox_events "
+        "WHERE published = FALSE AND cancelled_at IS NULL"
     )
     return int(row or 0)
 

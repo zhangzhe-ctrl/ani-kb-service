@@ -74,6 +74,7 @@ cp deploy/kubernetes/kb.yaml.template .work/deploy/kb.yaml
 5. 将 `__KB_MILVUS_ADDR__` 替换为 Milvus 地址（格式 `<host>:19530`）。
 6. 按第 1 节语义决定是否填写 `__KB_EMBEDDING_MODEL__` / `__RAG_EMBEDDING_MODEL__`（后者仅作请求未携带模型名时的兜底，一般与前者一致）。
 7. 命名空间不是 `ani-platform` 时，替换所有资源的 `namespace:` 字段，并同步 RustFS 预签名地址（`RUSTFS_ENDPOINT` / `RUSTFS_PUBLIC_ENDPOINT`）与证书 SAN。
+8. S3-KB-CONTROL 启用前：`KB_TENANT_SCOPE_KEY` 必须与 Gov `close-owners.json` 中 `owner_service="kb"` 行的 `scope_key` 一致（预检、Fence、Drain、Dispose 均核对该值）。PURGE 还需按现场历史签发上限和实测 PUT 时长填写 `KB_UPLOAD_CLOSE_LEGACY_MAX_TTL_SECONDS` / `KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_SECONDS` 并将 `KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_VERIFIED` 置 `true`；未验证时保持默认 `0/0/false`，预检会返回 `UPLOADS_NOT_QUIESCED` 而不是先关户。
 
 ## 4. 应用并检查
 

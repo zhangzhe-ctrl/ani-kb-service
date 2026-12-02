@@ -541,9 +541,10 @@ def test_query_works_without_cache_factory_returning_none():
     import asyncio
     resp = asyncio.new_event_loop().run_until_complete(servicer._query(req, ctx))
     # Still persists both messages to DB (cache is best-effort).
-    # 5 connections: KB existence check + user msg + history load (no
-    # cache, so _load_history falls back to DB) + assistant msg + Q&A audit.
-    assert len(pool.conns) == 5
+    # 6 connections: KB existence check + user msg/fence/work claim +
+    # history load (no cache, so _load_history falls back to DB) +
+    # assistant msg + Q&A audit + query-work finish.
+    assert len(pool.conns) == 6
     assert resp.answer == "hello"
 
 

@@ -45,6 +45,7 @@ import asyncpg
 
 from app.observability import metrics
 from app.repositories import outbox as outbox_repo
+from app.repositories import tenant_lifecycle as tenant_lifecycle_repo
 
 logger = logging.getLogger(__name__)
 
@@ -239,12 +240,35 @@ class OutboxDispatcher:
                 metrics.set_outbox_undispatched(
                     await outbox_repo.count_undispatched(conn)
                 )
+            # S3-KB-CONTROL: per-tenant closure. Query the fence states on the
+            # same connection as the poll (no extra pool acquisition).
+            tenant_ids = sorted(
+                {str(row.get("tenant_id")) for row in rows if row.get("tenant_id")}
+            )
+            fence_states: dict[str, str] = {}
+            try:
+                fence_states = await tenant_lifecycle_repo.get_fence_states(
+                    conn, tenant_ids=tenant_ids
+                )
+            except Exception:  # noqa: BLE001 — fail open; consumer gate is final
+                logger.warning(
+                    "outbox dispatcher: tenant fence lookup failed; publishing "
+                    "normally and relying on the consumer gate",
+                    exc_info=True,
+                )
         if not rows:
             return 0
         published_ids: list[int] = []
+        cancelled_rows: list[dict[str, Any]] = []
         try:
             for row in rows:
                 event_id = int(row["id"])
+                if fence_states.get(str(row.get("tenant_id") or "")) in (
+                    "CLOSING",
+                    "CLOSED",
+                ):
+                    cancelled_rows.append(row)
+                    continue
                 payload = row.get("payload")
                 if isinstance(payload, str):
                     payload_dict = json.loads(payload) if payload else {}
@@ -297,6 +321,19 @@ class OutboxDispatcher:
                 async with self._pool.acquire() as conn:
                     await outbox_repo.mark_dispatched_batch(
                         conn, event_ids=published_ids
+                    )
+            if cancelled_rows:
+                try:
+                    async with self._pool.acquire() as conn:
+                        async with conn.transaction():
+                            await tenant_lifecycle_repo.cancel_outbox_events_for_closure_in_tx(
+                                conn, events=cancelled_rows
+                            )
+                except Exception:  # noqa: BLE001 — next poll retries
+                    logger.warning(
+                        "outbox dispatcher: failed to cancel closing-tenant "
+                        "events (will retry next poll)",
+                        exc_info=True,
                     )
         # Heartbeat: one INFO line per productive iteration. If the loop is
         # ever suspected of hanging again, the timestamp gap between two

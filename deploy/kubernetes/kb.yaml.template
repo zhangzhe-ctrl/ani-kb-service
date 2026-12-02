@@ -25,6 +25,16 @@ data:
   RUSTFS_BUCKET: ani-kb-docs
   RUSTFS_REGION: us-east-1
   RUSTFS_PRESIGN_TTL_SECONDS: "900"
+  # S3-KB-CONTROL（tenant-space v1.8.4）：KB 生命周期栅栏 scope。必须与
+  # Gov close-owners.json 中 owner_service="kb" 行的 scope_key 完全一致。
+  KB_TENANT_SCOPE_KEY: "kb"
+  # PURGE 的上传静止能力声明：legacy 上限必须是部署历史真实最大预签名
+  # 有效期；request duration 必须是已实测的 PUT 最长请求时长，且 verified
+  # 置 true 才放行非空租户的 PURGE。未验证时保持 0/false，预检返回
+  # UPLOADS_NOT_QUIESCED。
+  KB_UPLOAD_CLOSE_LEGACY_MAX_TTL_SECONDS: "0"
+  KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_SECONDS: "0"
+  KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_VERIFIED: "false"
   # inference-service 控制面（InferenceEndpointResolver API：解析
   # served_model_name → 运行时端点）。按平台约定填写推理服务地址；
   # 开发/联调环境可用同 API 的 stub 顶替。

@@ -53,6 +53,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from typing import Any, Protocol, runtime_checkable
 
 import asyncpg
@@ -68,6 +69,7 @@ from app.repositories import operation as operation_repo
 from app.repositories import audit as audit_repo
 from app.repositories import document as doc_repo
 from app.repositories import knowledge_base as kb_repo
+from app.repositories import tenant_lifecycle as tenant_lifecycle_repo
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +176,11 @@ class ParseConsumer:
         self._semaphore: asyncio.Semaphore | None = None
         self._pending: set[asyncio.Task] = set()
         self._stopped = True
+        # S3-KB-CONTROL: stable owner identity for claimed PARSE work. Each
+        # delivery claims or takes over its work row with this owner; the
+        # finish SQL pins (owner_id, epoch) so a stale worker cannot close the
+        # task after a newer delivery took over.
+        self._work_owner = f"kb-parse:{uuid.uuid4()}"
 
     async def _resolve_runtime_endpoint(
         self, *, tenant_id: str, model: str
@@ -342,6 +349,61 @@ class ParseConsumer:
                 except asyncio.CancelledError:
                     pass
 
+    async def _claim_parse_work(
+        self, *, tenant_id: str, original_id: str
+    ) -> dict[str, Any] | None:
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                return await tenant_lifecycle_repo.claim_tenant_work_in_tx(
+                    conn,
+                    tenant_id=tenant_id,
+                    work_kind="PARSE",
+                    original_id=original_id,
+                    owner_id=self._work_owner,
+                    epoch=1,
+                )
+
+    async def _finish_work(
+        self,
+        work: dict[str, Any] | None,
+        *,
+        result: dict[str, Any],
+    ) -> None:
+        if work is None or not work.get("work_id"):
+            return
+        try:
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    await tenant_lifecycle_repo.finish_tenant_work_in_tx(
+                        conn,
+                        work_id=str(work["work_id"]),
+                        owner_id=str(work.get("owner_id") or ""),
+                        epoch=int(work.get("epoch") or 0),
+                        result=result,
+                    )
+        except Exception as exc:  # noqa: BLE001 — work close is best-effort
+            logger.warning(
+                "parse_consumer: failed to finish work %s: %s",
+                work.get("work_id"), exc,
+            )
+
+    async def _fail_task_for_closing(
+        self, *, tenant_id: str, task_id: str
+    ) -> None:
+        if not task_id:
+            return
+        try:
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    await tenant_lifecycle_repo.close_operation_for_tenant_closing_in_tx(
+                        conn, tenant_id=tenant_id, operation_id=task_id
+                    )
+        except Exception as exc:  # noqa: BLE001 — task close is best-effort
+            logger.warning(
+                "parse_consumer: failed to close task %s for TENANT_CLOSING: %s",
+                task_id, exc,
+            )
+
     async def process_message(self, payload: dict[str, Any]) -> None:
         """Run the parse pipeline for one task payload.
 
@@ -373,6 +435,48 @@ class ParseConsumer:
             )
             return
 
+        # S3-KB-CONTROL: register the real activity before any work starts.
+        # The claim locks the tenant fence: a CLOSING tenant rejects new parse
+        # execution; a redelivery takes over only after the prior delivery's
+        # lease is gone, and the epoch bump fences the old worker's finish.
+        try:
+            work = await self._claim_parse_work(
+                tenant_id=tenant_id, original_id=task_id or doc_id
+            )
+        except Exception:
+            logger.exception(
+                "parse_consumer: failed to claim work for doc %s %s",
+                doc_id, corr_ctx,
+            )
+            raise  # leave unacked for ack_wait redelivery
+        work_outcome = str((work or {}).get("_outcome") or "")
+        if work_outcome == "closing":
+            logger.info(
+                "parse_consumer: tenant %s is closing; refusing new parse for "
+                "doc %s and closing the original task %s",
+                tenant_id, doc_id, task_id,
+            )
+            await self._fail_task_for_closing(
+                tenant_id=tenant_id, task_id=task_id
+            )
+            return
+        if work_outcome == "already_done":
+            logger.info(
+                "parse_consumer: work for doc %s is already done; duplicate "
+                "delivery skipped %s", doc_id, corr_ctx,
+            )
+            await self._close_existing_parse_task(
+                tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
+                task_id=task_id, work=work,
+            )
+            return
+        if work_outcome in ("in_flight", "unknown"):
+            logger.warning(
+                "parse_consumer: work for doc %s is %s; not starting another "
+                "parse %s", doc_id, work_outcome, corr_ctx,
+            )
+            return
+
         # Resolve file_type and vector_store_id from the database.
         # These are not carried in the outbox payload.
         try:
@@ -395,6 +499,9 @@ class ParseConsumer:
                 "parse_consumer: doc %s not found in kb_documents, skipping %s",
                 doc_id, corr_ctx,
             )
+            await self._finish_work(
+                work, result={"status": "skipped", "reason": "DOC_NOT_FOUND"}
+            )
             return
 
         # Resolve the kb-owned object key for the original document. The
@@ -410,6 +517,10 @@ class ParseConsumer:
                 "(not in payload, not in kb_documents); skipping %s",
                 doc_id, corr_ctx,
             )
+            await self._finish_work(
+                work,
+                result={"status": "error", "reason": "STORAGE_PATH_MISSING"},
+            )
             return
 
         file_type = doc_row.get("file_type", "") or ""
@@ -417,6 +528,9 @@ class ParseConsumer:
             logger.error(
                 "parse_consumer: doc %s has no file_type, skipping %s",
                 doc_id, corr_ctx,
+            )
+            await self._finish_work(
+                work, result={"status": "error", "reason": "FILE_TYPE_MISSING"}
             )
             return
 
@@ -437,6 +551,10 @@ class ParseConsumer:
             logger.error(
                 "parse_consumer: kb %s has no vector_store_id, skipping "
                 "doc %s %s", kb_id, doc_id, corr_ctx,
+            )
+            await self._finish_work(
+                work,
+                result={"status": "error", "reason": "VECTOR_STORE_ID_MISSING"},
             )
             return
 
@@ -463,7 +581,7 @@ class ParseConsumer:
             )
             await self._fail_document_and_task(
                 tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
-                task_id=task_id, error_message=str(exc),
+                task_id=task_id, error_message=str(exc), work=work,
             )
             return
 
@@ -524,6 +642,7 @@ class ParseConsumer:
         # + the doc's sanitized error message) in the same transaction as
         # the task close — one entry per operation, not two.
         if not task_id:
+            await self._finish_work(work, result={"status": "done"})
             return
         try:
             async with self._pool.acquire() as conn:
@@ -532,31 +651,101 @@ class ParseConsumer:
                 )
                 if not doc_row:
                     # Doc deleted mid-parse; nothing meaningful to record.
+                    await self._finish_work(
+                        work, result={"status": "skipped", "reason": "DOC_GONE"}
+                    )
                     return
                 status = doc_row.get("parse_status")
                 if status == "ready":
                     await self._close_task_and_audit(
                         conn, tenant_id=tenant_id, kb_id=kb_id,
                         task_id=task_id, doc_row=doc_row, failed=False,
+                        work=work,
                     )
                 elif status == "failed":
                     await self._close_task_and_audit(
                         conn, tenant_id=tenant_id, kb_id=kb_id,
                         task_id=task_id, doc_row=doc_row, failed=True,
+                        work=work,
                     )
                 else:
                     # Non-terminal (pending/parsing/indexing) — e.g. the
                     # orchestrator skipped because the doc was concurrently
-                    # reset; leave the row for the next delivery.
+                    # reset; leave the task row for the next delivery but the
+                    # consumer's execution is over and must not pin Drain.
                     logger.warning(
                         "parse_consumer: doc %s parse_status=%s after "
                         "processing, leaving task %s open %s",
                         doc_id, status, task_id, corr_ctx,
                     )
+                    await self._finish_work(
+                        work,
+                        result={
+                            "status": "non_terminal",
+                            "parse_status": status,
+                        },
+                    )
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "parse_consumer: failed to close task %s for doc %s: %s %s",
                 task_id, doc_id, exc, corr_ctx,
+            )
+            await self._finish_work(
+                work,
+                result={"status": "error", "error": str(exc)},
+            )
+
+    async def _close_existing_parse_task(
+        self,
+        *,
+        tenant_id: str,
+        kb_id: str,
+        doc_id: str,
+        task_id: str,
+        work: dict[str, Any],
+    ) -> None:
+        """Close a task whose work finished before the task row was closed.
+
+        A crash between the work finish and kb_operations close leaves the
+        task open; a redelivery sees work=DONE. Re-running the parse is
+        unnecessary, but the original task must still reach its terminal
+        status (the work row's finish and the task close are not the same
+        record).
+        """
+        if not task_id:
+            return
+        try:
+            async with self._pool.acquire() as conn:
+                doc_row = await doc_repo.get_document(
+                    conn, tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
+                )
+                if not doc_row:
+                    await self._finish_work(
+                        work, result={"status": "skipped", "reason": "DOC_GONE"}
+                    )
+                    return
+                status = doc_row.get("parse_status")
+                if status == "ready":
+                    await self._close_task_and_audit(
+                        conn, tenant_id=tenant_id, kb_id=kb_id,
+                        task_id=task_id, doc_row=doc_row, failed=False,
+                        work=work,
+                    )
+                elif status == "failed":
+                    await self._close_task_and_audit(
+                        conn, tenant_id=tenant_id, kb_id=kb_id,
+                        task_id=task_id, doc_row=doc_row, failed=True,
+                        work=work,
+                    )
+                else:
+                    await self._finish_work(
+                        work,
+                        result={"status": "non_terminal", "parse_status": status},
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "parse_consumer: failed to close already-done task %s: %s",
+                task_id, exc,
             )
 
     async def _fail_document_and_task(
@@ -567,6 +756,7 @@ class ParseConsumer:
         doc_id: str,
         task_id: str,
         error_message: str,
+        work: dict[str, Any] | None = None,
     ) -> None:
         """Mark the document failed and close its task with that message.
 
@@ -591,6 +781,9 @@ class ParseConsumer:
                     conn, tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
                 )
                 if not doc_row:
+                    await self._finish_work(
+                        work, result={"status": "skipped", "reason": "DOC_GONE"}
+                    )
                     return
                 if doc_row.get("parse_status") == "ready":
                     logger.warning(
@@ -598,6 +791,7 @@ class ParseConsumer:
                         "downgrading it to failed on endpoint resolution "
                         "failure (transient) %s", doc_id, corr_ctx,
                     )
+                    await self._finish_work(work, result={"status": "done"})
                     return
                 trimmed = _truncate_audit_text(error_message)
                 await doc_repo.update_parse_status(
@@ -608,6 +802,9 @@ class ParseConsumer:
                     error_message=trimmed,
                 )
                 if not task_id:
+                    await self._finish_work(
+                        work, result={"status": "failed", "error": trimmed}
+                    )
                     return
                 # Overlay the row we just wrote instead of re-reading it.
                 await self._close_task_and_audit(
@@ -616,11 +813,15 @@ class ParseConsumer:
                     doc_row={**doc_row, "parse_status": "failed",
                              "error_message": trimmed},
                     failed=True,
+                    work=work,
                 )
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "parse_consumer: failed to mark doc %s failed / close task "
                 "%s: %s %s", doc_id, task_id, exc, corr_ctx,
+            )
+            await self._finish_work(
+                work, result={"status": "error", "error": str(exc)}
             )
 
     async def _close_task_and_audit(
@@ -632,6 +833,7 @@ class ParseConsumer:
         task_id: str,
         doc_row: dict[str, Any],
         failed: bool,
+        work: dict[str, Any] | None = None,
     ) -> None:
         """Close the kb_operations row and flip the parse-intent audit row.
 
@@ -653,6 +855,23 @@ class ParseConsumer:
         still records the outcome.
         """
         async with conn.transaction():
+            if work is not None:
+                finished = await tenant_lifecycle_repo.finish_tenant_work_in_tx(
+                    conn,
+                    work_id=str(work["work_id"]),
+                    owner_id=str(work.get("owner_id") or ""),
+                    epoch=int(work.get("epoch") or 0),
+                    result={"status": "failed" if failed else "completed"},
+                )
+                if finished is None:
+                    # A newer delivery took over (epoch bump) or the work is
+                    # already unknown; this worker must not close the original
+                    # task/audit on top of the new owner.
+                    logger.warning(
+                        "parse_consumer: stale worker for doc %s task %s; "
+                        "skipping task close", doc_row.get("id"), task_id,
+                    )
+                    return
             task_row = await operation_repo.get_operation(
                 conn, tenant_id=tenant_id, operation_id=task_id,
             )

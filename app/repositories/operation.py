@@ -222,6 +222,80 @@ async def acquire_run(
         return res == "UPDATE 1"
 
 
+async def rebind_pending_operation_resource_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    operation_id: str,
+    resource_id: str,
+    payload: dict[str, Any],
+) -> bool:
+    """Re-point a pending kb.create row at the KB actually being created.
+
+    A poison/legacy pending row can outlive its original KB (which was
+    soft-deleted or never committed). When CreateKB then legitimately creates a
+    new KB under the same idempotency key, the row must carry the new resource
+    identity; otherwise a crash before completion makes the retry look for the
+    old KB and hit ALREADY_EXISTS on the new one. Terminal rows are never
+    rewritten.
+    """
+    await set_tenant_context(conn, tenant_id)
+    result = await conn.execute(
+        """
+        UPDATE kb_operations
+           SET resource_id = $3,
+               payload = $4,
+               updated_at = now()
+         WHERE id = $1 AND tenant_id = $2
+           AND status NOT IN ('completed', 'failed')
+        """,
+        uuid.UUID(operation_id),
+        uuid.UUID(tenant_id),
+        uuid.UUID(resource_id),
+        json.dumps(payload, default=str),
+    )
+    return result == "UPDATE 1"
+
+
+async def reset_stale_kb_create_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    operation_id: str,
+    resource_id: str,
+    payload: dict[str, Any],
+) -> bool:
+    """Recycle a completed/failed kb.create row whose KB is gone.
+
+    DeleteKB removes the replay rows best-effort. If that cleanup failed, a
+    same-name re-create must still be idempotent: the stale terminal row is
+    reset to pending and bound to the new KB, so the next same-key retry
+    recovers the same KB_CREATE instead of replaying a deleted snapshot or
+    creating another KB. Only kb.create rows are eligible.
+    """
+    await set_tenant_context(conn, tenant_id)
+    result = await conn.execute(
+        """
+        UPDATE kb_operations
+           SET status = 'pending',
+               result = NULL,
+               resource_id = $3,
+               payload = $4,
+               started_at = NULL,
+               completed_at = NULL,
+               updated_at = now()
+         WHERE id = $1 AND tenant_id = $2
+           AND operation_type = 'kb.create'
+           AND status IN ('completed', 'failed')
+        """,
+        uuid.UUID(operation_id),
+        uuid.UUID(tenant_id),
+        uuid.UUID(resource_id),
+        json.dumps(payload, default=str),
+    )
+    return result == "UPDATE 1"
+
+
 async def revive_operation_in_tx(
     conn: asyncpg.Connection,
     *,

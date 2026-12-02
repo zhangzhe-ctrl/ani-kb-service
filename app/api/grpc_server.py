@@ -10,13 +10,14 @@ Core vector-stores API。上传链路为预签名直传 + CompleteDocumentUpload
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
 import queue
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import asyncpg
@@ -37,6 +38,7 @@ from app.repositories import knowledge_base as kb_repo
 from app.repositories import message as message_repo
 from app.repositories import operation as operation_repo
 from app.repositories import permission as permission_repo
+from app.repositories import tenant_lifecycle as tenant_lifecycle_repo
 from app.repositories.cursor import InvalidCursorError
 from app.core.config import settings
 from app.object_store import (
@@ -46,6 +48,7 @@ from app.object_store import (
     get_default_object_store,
 )
 from app.services.contracts import QueryResult
+from app.services.tenant_lifecycle import TenantLifecycleService
 from app.vector_store import MilvusVectorStore, VectorStoreError, get_default_vector_store
 
 logger = logging.getLogger(__name__)
@@ -130,6 +133,74 @@ def _vector_store_name(kb_id: str) -> str:
     return f"kb_{kb_id.replace('-', '')}"
 
 
+def _vector_backend_ref() -> str:
+    """Stable backend identity persisted with a KB_CREATE target."""
+    addr = (settings.milvus_addr or "").strip()
+    return f"milvus:{addr}" if addr else "milvus"
+
+
+def _kb_create_request_fingerprint(
+    tenant_id: str, request: Any, embedding_model: str
+) -> bytes:
+    """Immutable request fingerprint for the original KB_CREATE intent."""
+    body = {
+        "tenant_id": tenant_id,
+        "name": request.name,
+        "description": request.description or "",
+        "embedding_model": embedding_model,
+        "chunk_size": request.chunk_size or 1024,
+        "top_k": request.top_k or 5,
+        "score_threshold": request.score_threshold or 0.0,
+        "retrieval_mode": request.retrieval_mode or "hybrid",
+        "default_inference_service": request.default_inference_service or "",
+    }
+    raw = json.dumps(
+        body, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    return hashlib.sha256(b"kb-create-v1\n" + raw).digest()
+
+
+async def _lock_open_tenant_in_tx(
+    conn: asyncpg.Connection, tenant_id: str
+) -> dict[str, Any]:
+    """Lock the tenant fence and require OPEN for a new acceptance."""
+    fence = await tenant_lifecycle_repo.lock_tenant_fence(
+        conn,
+        tenant_id=tenant_id,
+        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+    )
+    if str(fence.get("state")) != "OPEN":
+        if str(fence.get("state")) == "CLOSED":
+            raise tenant_lifecycle_repo.TenantClosedError(
+                "tenant is closed; new KB acceptance is rejected"
+            )
+        raise tenant_lifecycle_repo.TenantClosingError(
+            "tenant is closing; new KB acceptance is rejected"
+        )
+    return fence
+
+
+def _abort_tenant_gate(context: Any, exc: Exception) -> None:
+    """Map a tenant gate exception to the existing gRPC error channel."""
+    if isinstance(exc, tenant_lifecycle_repo.TenantClosedError):
+        context.abort(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"TENANT_CLOSED: {exc}",
+        )
+    elif isinstance(exc, tenant_lifecycle_repo.TenantClosingError):
+        context.abort(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"TENANT_CLOSING: {exc}",
+        )
+    elif isinstance(exc, tenant_lifecycle_repo.CommandFingerprintMismatchError):
+        context.abort(
+            grpc.StatusCode.FAILED_PRECONDITION,
+            f"COMMAND_FINGERPRINT_MISMATCH: {exc}",
+        )
+    else:
+        raise exc
+
+
 # Upload size ceiling for the kb-owned bucket (CompleteDocumentUpload gate).
 # SPEC §6.1 DOC_TOO_LARGE / UX「文件大小超限（上限 100MB）」— the console
 # pre-validates but a direct PUT bypasses it, so the business layer enforces
@@ -186,11 +257,21 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         # through to rag-engine (Embed/Generate) so the stateless RPCs connect
         # directly to the tenant's own service.
         self._inference_service_client_factory = inference_service_client_factory
+        # S3-KB-CONTROL: shared lifecycle service used for KB_CREATE target
+        # recovery during CreateKB retries (same vector/object stores as the
+        # servicer).
+        self._lifecycle_service = TenantLifecycleService(
+            pool=pool,
+            vector_store=self._vector_store,
+            object_store=self._object_store,
+        )
         # Per-tenant orchestrator cache. Each tenant gets its own
         # QueryOrchestrator instance backed by a tenant-scoped
         # RetrieveService. This preserves multi-tenant isolation — a single
         # global orchestrator would cross tenant boundaries.
         self._orchestrators: dict[str, Any] = {}
+        # S3-KB-CONTROL: owner identity for in-flight Query/Retrieve work.
+        self._query_work_owner = f"kb-query:{uuid.uuid4()}"
 
     async def _resolve_runtime_endpoint(
         self, *, tenant_id: str, model: str
@@ -288,6 +369,37 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             )
             return "", ""  # unreachable; for type checkers
 
+    async def _finish_query_work(
+        self,
+        *,
+        work: dict[str, Any] | None,
+        owner_id: str,
+        epoch: int,
+        result: dict[str, Any],
+    ) -> None:
+        """Best-effort close of an in-flight Query/Retrieve work item.
+
+        A failure leaves the work RUNNING; Drain then reports unresolved work
+        instead of assuming the query finished.
+        """
+        if work is None or self._pool is None:
+            return
+        try:
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    await tenant_lifecycle_repo.finish_tenant_work_in_tx(
+                        conn,
+                        work_id=str(work["work_id"]),
+                        owner_id=owner_id,
+                        epoch=epoch,
+                        result=result,
+                    )
+        except Exception as exc:  # noqa: BLE001 — close is best-effort
+            logger.warning(
+                "kb-service: failed to finish query work %s: %s",
+                work.get("work_id"), exc,
+            )
+
     # ── 10 P0 RPCs ───────────────────────────────────────────────────────────
 
     def CreateKB(self, request, context):
@@ -349,119 +461,423 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
 
         idem_key = idem or f"create_kb:{tenant_id}:{request.name}"
 
-        # 2. idempotency replay: return existing result
-        async with self._pool.acquire() as conn:
-            existing = await operation_repo.find_by_idempotency_key(
-                conn,
-                tenant_id=tenant_id,
-                idempotency_key=idem_key,
-                operation_type="kb.create",
+        # embedding_model 解析：优先请求体显式值，缺省时回落 env 的
+        # KB_EMBEDDING_MODEL（SiliconFlow 只认全名前缀，如
+        # "BAAI/bge-m3"）。两者都为空 = 未配置所选向量模型 → 拒绝
+        # 建库（INVALID_ARGUMENT），不再静默使用默认模型。只求值一次，
+        # DB 行与向量库探测共用同一变量，防止两处表达式的单边漂移。
+        embedding_model = request.embedding_model or settings.embedding_model
+        if not embedding_model:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "embedding_model is required: provide it in the request "
+                "or set KB_EMBEDDING_MODEL",
             )
-            if existing and existing.get("result"):
-                # result is JSONB; asyncpg may return it as a str or already-
-                # parsed dict depending on the codec config. Normalize.
-                result = existing["result"]
-                if isinstance(result, str):
-                    result = json.loads(result)
-                # Replay only while the recorded KB is still alive. The
-                # name-fallback key above is shared by every same-name
-                # create in this tenant, so a soft-deleted KB's record
-                # must not shadow the re-create: get_kb hides deleted rows
-                # (None), and falling through to the INSERT path builds
-                # the new KB instead of returning a stale snapshot
-                # (bug: delete → same-name re-create returned the old id
-                # and the new KB never showed up in the list).
-                replay_id = str(result.get("id") or "")
-                replay_kb = (
-                    await kb_repo.get_kb(
-                        conn, tenant_id=tenant_id, kb_id=replay_id
-                    )
-                    if replay_id
-                    else None
-                )
-                if replay_kb is not None:
-                    return _kb_row_to_pb(result)
-                # deleted/unknown KB → skip replay, re-create below
+            return  # unreachable; for type checkers
 
-            # 3. INSERT knowledge_bases
-            # Name-collision 23505 → ALREADY_EXISTS. Two paths lead here:
-            # (a) another active KB in this tenant already uses the name;
-            # (b) a prior attempt committed the kb INSERT but crashed before
-            #     the kb_operations record was written, so the replay check
-            #     above found nothing and this retry re-inserts. Both must
-            #     surface as a clean 409, not UNKNOWN.
-            #     (Distinct from the kb_operations poison-key 23505 handled in
-            #     step 5 below, which self-heals by reusing the row.)
-            # No SAVEPOINT needed: create_kb runs in its own transaction, so
-            # the connection is clean when the exception is caught.
-            # embedding_model 解析：优先请求体显式值，缺省时回落 env 的
-            # KB_EMBEDDING_MODEL（SiliconFlow 只认全名前缀，如
-            # "BAAI/bge-m3"）。两者都为空 = 未配置所选向量模型 → 拒绝
-            # 建库（INVALID_ARGUMENT），不再静默使用默认模型。只求值一次，
-            # DB 行与向量库探测共用同一变量，防止两处表达式的单边漂移。
-            embedding_model = (
-                request.embedding_model or settings.embedding_model
-            )
-            if not embedding_model:
-                context.abort(
-                    grpc.StatusCode.INVALID_ARGUMENT,
-                    "embedding_model is required: provide it in the request "
-                    "or set KB_EMBEDDING_MODEL",
-                )
-                return  # unreachable; for type checkers
-            try:
+        request_fp = _kb_create_request_fingerprint(
+            tenant_id, request, embedding_model
+        )
+        backend_ref = _vector_backend_ref()
+
+        # 2. original acceptance transaction (S3-KB-CONTROL):
+        #    tenant fence -> original kb.create idempotency row -> KB row +
+        #    audit -> KB_CREATE target registration. The deterministic
+        #    collection target is persisted before any external dimension
+        #    probe/Milvus call, so a Fence can always enumerate it.
+        kb_row: dict[str, Any] | None = None
+        work: dict[str, Any] | None = None
+        operation_row: dict[str, Any] | None = None
+        try:
+            async with self._pool.acquire() as conn:
                 async with conn.transaction():
-                    kb_row = await kb_repo.create_kb(
+                    fence = await tenant_lifecycle_repo.lock_tenant_fence(
                         conn,
                         tenant_id=tenant_id,
-                        name=request.name,
-                        description=request.description,
-                        embedding_model=embedding_model,
-                        chunk_size=request.chunk_size or 1024,
-                        top_k=request.top_k or 5,
-                        # 未显式传入时落库存 0（表示未设置；运行时由 rag-engine 的
-                        # DEFAULT_SCORE_THRESHOLD 兜底），而不是硬编码 0.3。
-                        score_threshold=request.score_threshold or 0.0,
-                        retrieval_mode=request.retrieval_mode or "hybrid",
-                        # 建库时选定的默认推理模型；空串落库为 NULL（未设置），
-                        # 问答时由三级回落链解析（request → KB 行 → ""，
-                        # rag-engine 端由 settings.vllm_model 接管）。
-                        default_inference_service=request.default_inference_service or "",
+                        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
                     )
-                    # audit kb.create (plan §6.3) — same transaction as the kb
-                    # INSERT, so the audit row exists iff the KB does.
-                    await audit_repo.insert_audit_in_tx(
+                    existing = await operation_repo.find_by_idempotency_key(
                         conn,
                         tenant_id=tenant_id,
-                        kb_id=str(kb_row["id"]),
-                        action="kb.create",
-                        actor_user_id=_actor_user_id(context),
-                        before_state=None,
-                        after_state=_kb_audit_snapshot(kb_row),
+                        idempotency_key=idem_key,
+                        operation_type="kb.create",
                     )
-            except asyncpg.UniqueViolationError:
-                # UNIQUE(tenant_id, name) hit — mirrors the mapping in
-                # _update_kb (Gateway maps to HTTP 409). No failure audit:
-                # the kb INSERT failed, so no knowledge_bases row exists
-                # to satisfy kb_audit_log.kb_id (NOT NULL FK) — a create-
-                # failure audit row is structurally impossible (deviation
-                # logged in the P1 plan, B8 §6.3).
-                context.abort(
-                    grpc.StatusCode.ALREADY_EXISTS,
-                    "knowledge base name already exists in this tenant",
-                )
-                return  # unreachable; for type checkers
-            kb_id = str(kb_row["id"])
+                    if existing and existing.get("result"):
+                        # result is JSONB; asyncpg may return it as a str or
+                        # already-parsed dict. Normalize.
+                        result = existing["result"]
+                        if isinstance(result, str):
+                            result = json.loads(result)
+                        # Replay only while the recorded KB is still alive.
+                        # The name-fallback key above is shared by every
+                        # same-name create in this tenant, so a soft-deleted
+                        # KB's record must not shadow the re-create: get_kb
+                        # hides deleted rows (None), and falling through to
+                        # the INSERT path builds the new KB instead of
+                        # returning a stale snapshot.
+                        replay_id = str(result.get("id") or "")
+                        replay_kb = (
+                            await kb_repo.get_kb(
+                                conn, tenant_id=tenant_id, kb_id=replay_id
+                            )
+                            if replay_id
+                            else None
+                        )
+                        if replay_kb is not None:
+                            return _kb_row_to_pb(replay_kb)
+                        # deleted/unknown/tombstoned result → skip replay
 
-        # 4. D1 向量自管（issue-056）：直连独立 Milvus 建 collection，
-        # 不再调用 Core POST /vector-stores（下线知会在 #065）。
-        # collection 名沿用 vector_store_name = "kb_{kb_id}" 派生，并以同名
-        # 字符串作为 vector_store_id 落库——下游 parse/rebuild/retrieve 消费者
-        # 把 vector_store_id 当 collection 标识使用，语义平移、调用面零改动。
-        # 维度探测：用选定的 embedding 模型实测一条短文本，取返回的
-        # dimension 作为 collection 维度——collection 随模型自动切换，
-        # 不再固定读 env 的 EMBEDDING_DIM。探测失败（网络异常/模型名
-        # 无效等）不阻断建库：回落 env 值并记 warning。
+                    resume_kb: dict[str, Any] | None = None
+                    resume_work: dict[str, Any] | None = None
+                    if existing is not None:
+                        payload = existing.get("payload") or {}
+                        if isinstance(payload, str):
+                            payload = json.loads(payload)
+                        existing_kb_id = str(
+                            payload.get("kb_id")
+                            or existing.get("resource_id")
+                            or ""
+                        )
+                        try:
+                            uuid.UUID(existing_kb_id)
+                        except (TypeError, ValueError):
+                            existing_kb_id = ""
+                        if existing_kb_id:
+                            candidate_kb = await kb_repo.get_kb(
+                                conn,
+                                tenant_id=tenant_id,
+                                kb_id=existing_kb_id,
+                            )
+                            candidate_work = (
+                                await tenant_lifecycle_repo.get_kb_create_work_by_kb_id(
+                                    conn,
+                                    tenant_id=tenant_id,
+                                    kb_id=existing_kb_id,
+                                )
+                                if candidate_kb is not None
+                                else None
+                            )
+                            if candidate_kb is not None:
+                                if candidate_work is None:
+                                    # Legacy pending operation (old code
+                                    # committed the KB row before KB_CREATE
+                                    # registration existed). Register the
+                                    # original deterministic target now; the
+                                    # same kb_id/name keeps it idempotent.
+                                    if str(fence.get("state")) != "OPEN":
+                                        raise tenant_lifecycle_repo.TenantClosingError(
+                                            "tenant is closing; original KB "
+                                            "create cannot be resumed"
+                                        )
+                                    candidate_work = (
+                                        await tenant_lifecycle_repo.reserve_kb_create_in_tx(
+                                            conn,
+                                            tenant_id=tenant_id,
+                                            kb_id=existing_kb_id,
+                                            original_operation_id=str(existing["id"]),
+                                            idempotency_key=idem_key,
+                                            backend_ref=backend_ref,
+                                            collection_name=_vector_store_name(
+                                                existing_kb_id
+                                            ),
+                                            request_fingerprint=request_fp,
+                                        )
+                                    )
+                                state = str(candidate_work.get("state") or "")
+                                stage = str(
+                                    candidate_work.get("create_stage") or ""
+                                )
+                                outcome = str(
+                                    candidate_work.get("create_outcome") or ""
+                                )
+                                if state == "DONE" and stage == "CANCELLED_BEFORE_CREATE":
+                                    raise tenant_lifecycle_repo.TenantClosingError(
+                                        "original KB create was cancelled by "
+                                        "the tenant close fence"
+                                    )
+                                if state == "DONE" and outcome == "PRESENT":
+                                    await operation_repo.complete_operation_in_tx(
+                                        conn,
+                                        tenant_id=tenant_id,
+                                        operation_id=str(existing["id"]),
+                                        result=candidate_kb,
+                                    )
+                                    return _kb_row_to_pb(candidate_kb)
+                                if state == "DONE" and outcome == "ABSENT":
+                                    context.abort(
+                                        grpc.StatusCode.FAILED_PRECONDITION,
+                                        "KB_CREATE_RESULT_ABSENT: the original "
+                                        "collection target is confirmed absent",
+                                    )
+                                if state == "UNKNOWN":
+                                    context.abort(
+                                        grpc.StatusCode.FAILED_PRECONDITION,
+                                        "KB_CREATE_RESULT_UNKNOWN: the original "
+                                        "collection create result is unknown",
+                                    )
+                                if state in ("ACCEPTED", "RUNNING", "CLOSING"):
+                                    if str(fence.get("state")) != "OPEN":
+                                        raise tenant_lifecycle_repo.TenantClosingError(
+                                            "tenant is closing; original KB "
+                                            "create cannot be resumed"
+                                        )
+                                    # Keep the original operation row pointing
+                                    # at the KB_CREATE target being resumed.
+                                    await operation_repo.rebind_pending_operation_resource_in_tx(
+                                        conn,
+                                        tenant_id=tenant_id,
+                                        operation_id=str(existing["id"]),
+                                        resource_id=str(candidate_kb["id"]),
+                                        payload={
+                                            "kb_id": str(candidate_kb["id"]),
+                                            "name": candidate_kb.get("name")
+                                            or request.name,
+                                            "embedding_model": (
+                                                candidate_kb.get("embedding_model")
+                                                or embedding_model
+                                            ),
+                                        },
+                                    )
+                                    resume_kb = candidate_kb
+                                    resume_work = candidate_work
+                                    operation_row = existing
+
+                    if resume_kb is None or resume_work is None:
+                        if str(fence.get("state")) != "OPEN":
+                            raise tenant_lifecycle_repo.TenantClosingError(
+                                "tenant is closing; new KB acceptance is rejected"
+                            )
+                        # 3. INSERT knowledge_bases
+                        # Name-collision 23505 → ALREADY_EXISTS. Two paths
+                        # lead here: (a) another active KB in this tenant
+                        # already uses the name; (b) a prior attempt
+                        # committed the kb INSERT but crashed before the
+                        # kb_operations record was written. Both must surface
+                        # as a clean 409, not UNKNOWN.
+                        try:
+                            kb_row = await kb_repo.create_kb(
+                                conn,
+                                tenant_id=tenant_id,
+                                name=request.name,
+                                description=request.description,
+                                embedding_model=embedding_model,
+                                chunk_size=request.chunk_size or 1024,
+                                top_k=request.top_k or 5,
+                                # 未显式传入时落库存 0（表示未设置；运行时由
+                                # rag-engine 的 DEFAULT_SCORE_THRESHOLD 兜底），
+                                # 而不是硬编码 0.3。
+                                score_threshold=request.score_threshold or 0.0,
+                                retrieval_mode=request.retrieval_mode or "hybrid",
+                                default_inference_service=(
+                                    request.default_inference_service or ""
+                                ),
+                            )
+                        except asyncpg.UniqueViolationError:
+                            context.abort(
+                                grpc.StatusCode.ALREADY_EXISTS,
+                                "knowledge base name already exists in this tenant",
+                            )
+                            return  # unreachable; for type checkers
+                        # audit kb.create (plan §6.3) — same transaction as the
+                        # kb INSERT, so the audit row exists iff the KB does.
+                        await audit_repo.insert_audit_in_tx(
+                            conn,
+                            tenant_id=tenant_id,
+                            kb_id=str(kb_row["id"]),
+                            action="kb.create",
+                            actor_user_id=_actor_user_id(context),
+                            before_state=None,
+                            after_state=_kb_audit_snapshot(kb_row),
+                        )
+                        # Original kb.create idempotency row. It is created in
+                        # this same transaction so a retry with the original
+                        # key recovers the same KB + KB_CREATE work.
+                        if existing is None:
+                            try:
+                                async with conn.transaction():
+                                    operation_row = (
+                                        await operation_repo.create_operation_in_tx(
+                                            conn,
+                                            tenant_id=tenant_id,
+                                            idempotency_key=idem_key,
+                                            operation_type="kb.create",
+                                            resource_type="knowledge_base",
+                                            resource_id=str(kb_row["id"]),
+                                            payload={
+                                                "kb_id": str(kb_row["id"]),
+                                                "name": request.name,
+                                                "embedding_model": embedding_model,
+                                            },
+                                            status="pending",
+                                        )
+                                    )
+                            except asyncpg.UniqueViolationError:
+                                operation_row = (
+                                    await operation_repo.find_by_idempotency_key(
+                                        conn,
+                                        tenant_id=tenant_id,
+                                        idempotency_key=idem_key,
+                                        operation_type="kb.create",
+                                    )
+                                )
+                                if operation_row is None:
+                                    raise
+                        else:
+                            operation_row = existing
+                            # A stale pending row can point at a soft-deleted
+                            # original KB. Rebind it to the KB actually being
+                            # created so a crash-before-complete retry still
+                            # recovers the same KB_CREATE instead of tripping
+                            # the same-name UNIQUE on the new row. A stale
+                            # terminal row (DeleteKB cleanup failure) is
+                            # recycled to pending for the same reason.
+                            payload = {
+                                "kb_id": str(kb_row["id"]),
+                                "name": request.name,
+                                "embedding_model": embedding_model,
+                            }
+                            if str(existing.get("status") or "") in (
+                                "completed",
+                                "failed",
+                            ):
+                                await operation_repo.reset_stale_kb_create_in_tx(
+                                    conn,
+                                    tenant_id=tenant_id,
+                                    operation_id=str(existing["id"]),
+                                    resource_id=str(kb_row["id"]),
+                                    payload=payload,
+                                )
+                            else:
+                                await operation_repo.rebind_pending_operation_resource_in_tx(
+                                    conn,
+                                    tenant_id=tenant_id,
+                                    operation_id=str(existing["id"]),
+                                    resource_id=str(kb_row["id"]),
+                                    payload=payload,
+                                )
+
+                        work = await tenant_lifecycle_repo.reserve_kb_create_in_tx(
+                            conn,
+                            tenant_id=tenant_id,
+                            kb_id=str(kb_row["id"]),
+                            original_operation_id=str(operation_row["id"]),
+                            idempotency_key=idem_key,
+                            backend_ref=backend_ref,
+                            collection_name=_vector_store_name(str(kb_row["id"])),
+                            request_fingerprint=request_fp,
+                        )
+                    else:
+                        kb_row = resume_kb
+                        work = resume_work
+                        operation_row = operation_row or existing
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
+        except Exception:
+            # failure audit kb.create is impossible without a KB row; keep the
+            # original create error semantics (no partial success).
+            raise
+
+        assert kb_row is not None and work is not None and operation_row is not None
+        work_id = str(work["work_id"])
+        collection_name = str(work["collection_name"])
+
+        async def _reload_work() -> dict[str, Any]:
+            async with self._pool.acquire() as conn:
+                row = await tenant_lifecycle_repo.get_tenant_work(
+                    conn, work_id=work_id
+                )
+            if row is None:
+                context.abort(
+                    grpc.StatusCode.INTERNAL, "KB_CREATE work row vanished"
+                )
+            return row
+
+        async def _complete_original_create(final_row: dict[str, Any]) -> None:
+            async with self._pool.acquire() as conn:
+                await operation_repo.complete_operation(
+                    conn,
+                    tenant_id=tenant_id,
+                    operation_id=str(operation_row["id"]),
+                    result=final_row,
+                )
+
+        # 3. Resume/recover an already-attempted or already-finished target.
+        work = await _reload_work()
+        state = str(work.get("state") or "")
+        stage = str(work.get("create_stage") or "")
+        if state == "DONE":
+            if stage == "CANCELLED_BEFORE_CREATE":
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "TENANT_CLOSING: original KB create was cancelled",
+                )
+            if str(work.get("create_outcome") or "") == "PRESENT":
+                await _complete_original_create(kb_row)
+                return _kb_row_to_pb(kb_row)
+        if state == "UNKNOWN":
+            context.abort(
+                grpc.StatusCode.UNAVAILABLE,
+                "KB_CREATE_RESULT_UNKNOWN: the original collection create "
+                "result is unknown; Drain must converge it",
+            )
+        if stage in (
+            "CREATE_DISPATCHING",
+            "CREATE_UNKNOWN",
+            "COLLECTION_PRESENT",
+            "METADATA_RECORDED",
+        ):
+            await self._lifecycle_service.recover_kb_create(work)
+            work = await _reload_work()
+            state = str(work.get("state") or "")
+            stage = str(work.get("create_stage") or "")
+            if state == "DONE" and str(work.get("create_outcome") or "") == "PRESENT":
+                await _complete_original_create(kb_row)
+                return _kb_row_to_pb(kb_row)
+            if state == "DONE" and stage == "CANCELLED_BEFORE_CREATE":
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "TENANT_CLOSING: original KB create was cancelled",
+                )
+            if state == "UNKNOWN":
+                context.abort(
+                    grpc.StatusCode.UNAVAILABLE,
+                    "KB_CREATE_RESULT_UNKNOWN: a single absent probe is not "
+                    "enough to cancel the original create",
+                )
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "KB_CREATE_IN_PROGRESS: another original create attempt is "
+                "still in progress",
+            )
+
+        # 4. Dimension probe is external. Register DIMENSION_PROBE + owner/epoch
+        #    before starting it; Fence can then cancel a create that never
+        #    dispatched an external call, while an attempted create is waited
+        #    for by Drain.
+        owner_id = f"kb-create:{uuid.uuid4()}"
+        epoch = int(work.get("epoch") or 0) + 1
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                started = await tenant_lifecycle_repo.begin_kb_dimension_probe_in_tx(
+                    conn,
+                    work_id=work_id,
+                    owner_id=owner_id,
+                    epoch=epoch,
+                )
+        if started is None:
+            work = await _reload_work()
+            if str(work.get("create_stage") or "") == "CANCELLED_BEFORE_CREATE":
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "TENANT_CLOSING: original KB create was cancelled",
+                )
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "KB_CREATE_IN_PROGRESS: original KB create could not be claimed",
+            )
+        # Preserve the original probe behaviour: a probe failure falls back to
+        # KB_EMBEDDING_DIM and does not block KB creation.
         probe_dim = 0
         try:
             if self._rag_engine_grpc_client_factory is not None:
@@ -470,13 +886,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 rag_engine_grpc = _default_rag_engine_grpc_client()
             # Resolve the embedding service endpoint from the selected
             # embedding model (model = tenant boundary) so the probe connects
-            # directly to the tenant's own service. The canonical
-            # served_model_name is used as the request-body model.
+            # directly to the tenant's own service.
             probe_endpoint, probe_model = await self._resolve_runtime_endpoint(
                 tenant_id=tenant_id, model=embedding_model
             )
             _, probe_dim = await rag_engine_grpc.embed(
-                texts=["dimension probe"], model=probe_model or embedding_model,
+                texts=["dimension probe"],
+                model=probe_model or embedding_model,
                 runtime_endpoint=probe_endpoint,
             )
         except Exception as exc:  # noqa: BLE001 — 探测仅降级，不阻断建库
@@ -488,65 +904,108 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 exc,
             )
         dimension = probe_dim or settings.embedding_dim
-        collection_name = _vector_store_name(kb_id)
+
+        # 5. Second gate: re-check OPEN + original owner/epoch, persist the
+        #    dimension and CREATE_DISPATCHING, then commit BEFORE the external
+        #    Milvus call. If Fence wins the race here and no attempt was sent,
+        #    the work is cancelled; if this registration wins, the create is a
+        #    prior accepted write that Drain must wait for.
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                begin = await tenant_lifecycle_repo.begin_kb_collection_create_in_tx(
+                    conn,
+                    work_id=work_id,
+                    owner_id=owner_id,
+                    epoch=epoch,
+                    dimension=dimension,
+                )
+        outcome = str(begin.get("_outcome") or "")
+        if outcome in ("cancelled", "closed"):
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "TENANT_CLOSING: original KB create was fenced before dispatch",
+            )
+        if outcome == "already_done":
+            work = await _reload_work()
+            if str(work.get("create_stage") or "") == "CANCELLED_BEFORE_CREATE":
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "TENANT_CLOSING: original KB create was cancelled",
+                )
+            if str(work.get("create_outcome") or "") == "PRESENT":
+                await _complete_original_create(kb_row)
+                return _kb_row_to_pb(kb_row)
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "KB_CREATE_IN_PROGRESS: original KB create is already finished "
+                "without a present target",
+            )
+        if outcome == "stale":
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "KB_CREATE_IN_PROGRESS: original KB create ownership changed",
+            )
+        if outcome != "claimed":
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "KB_CREATE_IN_PROGRESS: another original create attempt is "
+                "still in progress",
+            )
+
+        # 6. External Milvus create (outside any DB transaction).
         try:
             await self._vector_store.create_collection(
                 name=collection_name, dim=dimension, metric="COSINE"
             )
-            async with self._pool.acquire() as conn:
-                await kb_repo.set_vector_store_id(
-                    conn,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    vector_store_id=collection_name,
-                )
         except VectorStoreError as e:
-            # Best-effort cleanup: soft-delete the KB row so retries can
-            # re-create. We don't abort here on cleanup failure.
+            # Never soft-delete the KB/catalog here: the external result may
+            # be unknown. Persist CREATE_UNKNOWN/UNKNOWN so Drain stays
+            # incomplete and the collection can be recovered by its exact
+            # persisted name; do not create a second KB/collection.
             async with self._pool.acquire() as conn:
-                await kb_repo.soft_delete_kb(conn, tenant_id=tenant_id, kb_id=kb_id)
+                async with conn.transaction():
+                    await tenant_lifecycle_repo.record_kb_collection_result_in_tx(
+                        conn,
+                        work_id=work_id,
+                        owner_id=owner_id,
+                        epoch=epoch,
+                        result={"outcome": "UNKNOWN"},
+                    )
             context.abort(
                 grpc.StatusCode.UNAVAILABLE,
                 f"Milvus collection creation failed: {e}",
             )
             return  # unreachable
 
-        # 5. write kb_operations(idempotency_key, result=kb) for replay
-        # Poison-key self-heal: a prior attempt that crashed between create
-        # and complete leaves a pending row with result=NULL; the replay
-        # check above skips it, so this INSERT hits the UNIQUE constraint.
-        # Reuse that pending row and complete it (self-heal).
+        # 7. Same original result transaction: COLLECTION_PRESENT/PRESENT +
+        #    KB.vector_store_id, then METADATA_RECORDED/DONE. These record an
+        #    already-happened external result and are allowed during CLOSING.
+        final_row = dict(kb_row)
+        final_row["vector_store_id"] = collection_name
         async with self._pool.acquire() as conn:
-            try:
-                task_row = await operation_repo.create_operation(
+            async with conn.transaction():
+                recorded = await tenant_lifecycle_repo.record_kb_collection_result_in_tx(
                     conn,
-                    tenant_id=tenant_id,
-                    idempotency_key=idem_key,
-                    operation_type="kb.create",
-                    resource_type="knowledge_base",
-                    resource_id=kb_id,
-                    payload={"kb_id": kb_id, "name": request.name},
-                    status="pending",
+                    work_id=work_id,
+                    owner_id=owner_id,
+                    epoch=epoch,
+                    result={
+                        "outcome": "PRESENT",
+                        "vector_store_id": collection_name,
+                        "dimension": dimension,
+                    },
                 )
-            except asyncpg.UniqueViolationError:
-                existing = await operation_repo.find_by_idempotency_key(
-                    conn,
-                    tenant_id=tenant_id,
-                    idempotency_key=idem_key,
-                    operation_type="kb.create",
-                )
-                if existing is None:
-                    # Row vanished between INSERT and SELECT; surface it.
-                    raise
-                task_row = existing
-            await operation_repo.complete_operation(
-                conn,
-                tenant_id=tenant_id,
-                operation_id=str(task_row["id"]),
-                result=kb_row,
-            )
-
-        return _kb_row_to_pb(kb_row)
+                if recorded is not None:
+                    await tenant_lifecycle_repo.mark_kb_create_metadata_recorded_in_tx(
+                        conn, work_id=work_id, owner_id=owner_id, epoch=epoch
+                    )
+                    await operation_repo.complete_operation_in_tx(
+                        conn,
+                        tenant_id=tenant_id,
+                        operation_id=str(operation_row["id"]),
+                        result=final_row,
+                    )
+        return _kb_row_to_pb(final_row)
 
     def GetKB(self, request, context):
         return _run_async(self._get_kb(request, context))
@@ -642,6 +1101,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         try:
             async with self._pool.acquire() as conn:
                 async with conn.transaction():
+                    fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                        conn,
+                        tenant_id=tenant_id,
+                        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                    )
                     # 2. idempotency replay: return the recorded result row
                     existing = await operation_repo.find_by_idempotency_key(
                         conn,
@@ -654,6 +1118,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         if isinstance(result, str):
                             result = json.loads(result)
                         return _kb_row_to_pb(result)
+
+                    # Fence rejects NEW UpdateKB work, not the replay of an
+                    # already-completed original command.
+                    if str(fence.get("state")) != "OPEN":
+                        raise tenant_lifecycle_repo.TenantClosingError(
+                            "tenant is closing; UpdateKB is rejected"
+                        )
 
                     # audit before_state: the row as it stands pre-UPDATE
                     # (None when the tenant filter hides the KB → the 404 abort below).
@@ -746,6 +1217,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         operation_id=str(task_row["id"]),
                         result=kb_row,
                     )
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
         except Exception:
             # failure audit kb.update (plan §6.3): 404/409 business
             # rejections are recorded; INVALID_ARGUMENT never reaches here
@@ -796,6 +1270,24 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         #    before_state to record (deviation logged in the P1 plan, B8 §6.3).
         async with self._pool.acquire() as conn:
             async with conn.transaction():
+                fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                    conn,
+                    tenant_id=tenant_id,
+                    scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                )
+                # S3-KB-CONTROL: CLOSING/CLOSED tenant rejects ordinary
+                # foreground DeleteKB. Only the owner close worker (with the
+                # original close_command_id, frozen disposition and Drain /
+                # retention preconditions) may enter the shared disposal
+                # kernel, and that kernel is delivered by S3-KB-DATA. A normal
+                # KB-service delete permission must not bypass the freeze.
+                if str(fence.get("state")) != "OPEN":
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "TENANT_CLOSING: ordinary DeleteKB is rejected while "
+                        "the tenant is closing",
+                    )
+                    return
                 kb_row = await kb_repo.get_kb(
                     conn, tenant_id=tenant_id, kb_id=kb_id
                 )
@@ -945,42 +1437,124 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         # Core-down UNAVAILABLE path it replaces.
         actor = _actor_user_id(context)
         intent: dict[str, Any] | None = None
+        issue_id = ""
         try:
-            async with self._pool.acquire() as conn:
-                kb_row = await kb_repo.get_kb(
-                    conn, tenant_id=request.tenant_id, kb_id=request.kb_id
-                )
-            if kb_row is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, "knowledge base not found")
-                return
-            if kb_row.get("status") == "rebuilding":
-                # B6 (#24): uploads are mutually exclusive with a running
-                # full-KB rebuild (doc.create failure audits this path).
-                context.abort(
-                    grpc.StatusCode.FAILED_PRECONDITION,
-                    "knowledge base is rebuilding",
-                )
-                return
-
             doc_id = str(uuid.uuid4())
             # D1 key rule (ADR §D1): 正本 {kb_id}/{doc_id} — 无文件名后缀，
             # 同一 doc 的重传覆盖同一 key，产物 key 由 #059 规则派生。
             storage_path = f"{request.kb_id}/{doc_id}"
-            intent = _doc_intent_snapshot(request, storage_path=storage_path)
+            expires_at: datetime | None = None
+
+            # S3-KB-CONTROL: KB existence/rebuild checks and the presign
+            # issuance reservation are one acceptance transaction with the
+            # tenant fence. If Fence wins, no URL is signed; if this wins, the
+            # issue row is enumerable by Drain before any URL exists.
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                        conn,
+                        tenant_id=request.tenant_id,
+                        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                    )
+                    if str(fence.get("state")) != "OPEN":
+                        raise tenant_lifecycle_repo.TenantClosingError(
+                            "tenant is closing; new upload URLs are rejected"
+                        )
+                    kb_row = await kb_repo.get_kb(
+                        conn, tenant_id=request.tenant_id, kb_id=request.kb_id
+                    )
+                    if kb_row is None:
+                        context.abort(
+                            grpc.StatusCode.NOT_FOUND, "knowledge base not found"
+                        )
+                        return
+                    if kb_row.get("status") == "rebuilding":
+                        # B6 (#24): uploads are mutually exclusive with a
+                        # running full-KB rebuild (doc.create failure audits
+                        # this path).
+                        context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "knowledge base is rebuilding",
+                        )
+                        return
+                    ttl = int(
+                        getattr(
+                            self._object_store,
+                            "presign_ttl_seconds",
+                            settings.rustfs_presign_ttl_seconds,
+                        )
+                        or 0
+                    )
+                    if ttl <= 0:
+                        context.abort(
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "presign TTL must be positive",
+                        )
+                        return
+                    # Built only after the KB gate passed: the failure audit's
+                    # kb_audit_log.kb_id FK needs the KB row, and a KB-missing
+                    # rejection must record intent=None (legacy behavior).
+                    intent = _doc_intent_snapshot(
+                        request, storage_path=storage_path
+                    )
+                    expires_at = datetime.now(timezone.utc) + timedelta(
+                        seconds=ttl
+                    )
+                    issue = await tenant_lifecycle_repo.reserve_upload_issue_in_tx(
+                        conn,
+                        tenant_id=request.tenant_id,
+                        kb_id=request.kb_id,
+                        doc_id=doc_id,
+                        key=storage_path,
+                        expires_at=expires_at,
+                    )
+                    issue_id = str(issue["issue_id"])
 
             # 1. presign PUT against kb's own bucket — public/NodePort view
             #    (frontend-reachable), TTL from settings (default 15 min).
+            #    The issue row was committed first, so a Fence after this point
+            #    still sees the signed window.
             try:
                 upload_url = await self._object_store.presigned_put_object(
                     key=storage_path
                 )
                 metrics.inc_presign("presign_put", True)
+                # Backfill ISSUED with the actual expiry before returning the
+                # URL. A failure here must not drop the reservation: the row
+                # then stays RESERVED/UNKNOWN and Drain still waits for its
+                # signed window instead of assuming no upload exists.
+                try:
+                    async with self._pool.acquire() as conn:
+                        await tenant_lifecycle_repo.mark_upload_issue_in_tx(
+                            conn,
+                            issue_id=issue_id,
+                            state="ISSUED",
+                            expires_at=expires_at,
+                        )
+                except Exception as exc:  # noqa: BLE001 — keep the reservation
+                    logger.warning(
+                        "kb-service: failed to mark upload issue %s ISSUED "
+                        "(keeping the reservation): %s", issue_id, exc,
+                    )
             except ObjectStoreError as e:
                 metrics.inc_presign("presign_put", False)
+                try:
+                    async with self._pool.acquire() as conn:
+                        await tenant_lifecycle_repo.mark_upload_issue_in_tx(
+                            conn, issue_id=issue_id, state="UNKNOWN"
+                        )
+                except Exception as exc:  # noqa: BLE001 — keep the reservation
+                    logger.warning(
+                        "kb-service: failed to mark upload issue %s UNKNOWN "
+                        "(keeping the reservation): %s", issue_id, exc,
+                    )
                 context.abort(
                     grpc.StatusCode.UNAVAILABLE, f"RustFS presign failed: {e}"
                 )
                 return
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
         except Exception:
             info = _audit_failure_info(context)
             if info is not None:
@@ -1272,7 +1846,20 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 from app.repositories import outbox as outbox_repo
 
                 async with conn.transaction():
-                    # a0. KB gate — B6 (#24): a KB under full rebuild rejects
+                    # a0. Tenant fence — S3-KB-CONTROL: if this complete call
+                    #     creates a new document/parse task, it is a new
+                    #     execution and must serialize with Fence. The replay
+                    #     branch above is a pure read and stays allowed.
+                    fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                        conn,
+                        tenant_id=tenant_id,
+                        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                    )
+                    if str(fence.get("state")) != "OPEN":
+                        raise tenant_lifecycle_repo.TenantClosingError(
+                            "tenant is closing; new document uploads are rejected"
+                        )
+                    # a1. KB gate — B6 (#24): a KB under full rebuild rejects
                     #     new parses (checked inside the tx so the read is
                     #     consistent with the write below).
                     kb_row = await kb_repo.get_kb(
@@ -1422,6 +2009,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                                 "task_id": task_id,
                             },
                         )
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
         except Exception:
             # failure audit doc.create (plan §6.3): business rejections
             # (HeadObject empty object, KB missing/rebuilding) are recorded;
@@ -1527,6 +2117,18 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         try:
             async with self._pool.acquire() as conn:
                 async with conn.transaction():
+                    # S3-KB-CONTROL: destructive document deletion is a new
+                    # write. CLOSING must not allow a RETAIN freeze to be
+                    # bypassed by a foreground delete; disposal owns it later.
+                    fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                        conn,
+                        tenant_id=request.tenant_id,
+                        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                    )
+                    if str(fence.get("state")) != "OPEN":
+                        raise tenant_lifecycle_repo.TenantClosingError(
+                            "tenant is closing; DeleteDocument is rejected"
+                        )
                     kb_row = await kb_repo.get_kb(
                         conn, tenant_id=request.tenant_id, kb_id=request.kb_id
                     )
@@ -1577,6 +2179,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         kb_id=request.kb_id,
                         doc_id=request.doc_id,
                     )
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
         except Exception:
             # failure audit doc.delete (plan §6.3): 404 business rejections
             # are recorded; INVALID_ARGUMENT never reaches here (validated
@@ -1722,22 +2327,64 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         # 3-4. persist user message + Valkey cache (best-effort).
         # create_session + insert_message(user) run in a single transaction so
         # a partial user-message write can't survive a crash mid-RPC (SPEC §6.1).
+        # S3-KB-CONTROL: a Query writes session/messages, so it is a new
+        # acceptance — it locks the tenant fence, is rejected under CLOSING,
+        # and registers QUERY work so Drain waits for the in-flight turn.
+        query_work: dict[str, Any] | None = None
+        query_work_owner = self._query_work_owner
+        query_work_epoch = 1
         if self._pool is not None:
-            async with self._pool.acquire() as conn:
-                async with conn.transaction():
-                    await message_repo.create_session_in_tx(
-                        conn,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        session_id=session_id,
-                    )
-                    await message_repo.insert_message_in_tx(
-                        conn,
-                        tenant_id=tenant_id,
-                        session_id=session_id,
-                        role="user",
-                        content=request.question,
-                    )
+            try:
+                async with self._pool.acquire() as conn:
+                    async with conn.transaction():
+                        fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                            conn,
+                            tenant_id=tenant_id,
+                            scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                        )
+                        if str(fence.get("state")) != "OPEN":
+                            raise tenant_lifecycle_repo.TenantClosingError(
+                                "tenant is closing; new Query is rejected"
+                            )
+                        query_work = (
+                            await tenant_lifecycle_repo.claim_tenant_work_in_tx(
+                                conn,
+                                tenant_id=tenant_id,
+                                work_kind="QUERY",
+                                original_id=str(uuid.uuid4()),
+                                owner_id=query_work_owner,
+                                epoch=query_work_epoch,
+                            )
+                        )
+                        if query_work.get("_outcome") == "closing":
+                            raise tenant_lifecycle_repo.TenantClosingError(
+                                "tenant is closing; new Query is rejected"
+                            )
+                        if query_work.get("_outcome") not in (
+                            "claimed",
+                            "claimed_takeover",
+                        ):
+                            context.abort(
+                                grpc.StatusCode.FAILED_PRECONDITION,
+                                "QUERY_WORK_NOT_ACCEPTED",
+                            )
+                            return
+                        await message_repo.create_session_in_tx(
+                            conn,
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            session_id=session_id,
+                        )
+                        await message_repo.insert_message_in_tx(
+                            conn,
+                            tenant_id=tenant_id,
+                            session_id=session_id,
+                            role="user",
+                            content=request.question,
+                        )
+            except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+                _abort_tenant_gate(context, gate_exc)
+                return
 
         cache = self._session_cache_factory()
         if cache is not None:
@@ -1788,6 +2435,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 cache=cache,
                 error=e,
             )
+            await self._finish_query_work(
+                work=query_work,
+                owner_id=query_work_owner,
+                epoch=query_work_epoch,
+                result={"status": "error", "error": str(e)},
+            )
             raise
         answer = result.answer
         sources = result.sources
@@ -1795,26 +2448,41 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         output_tokens = result.output_tokens
 
         # 6-7. persist assistant message + Valkey cache (best-effort).
-        await self._persist_assistant(
-            tenant_id=tenant_id, session_id=session_id,
-            answer=answer, sources=sources,
-            input_tokens=input_tokens, output_tokens=output_tokens,
-            cache=cache,
-        )
+        try:
+            await self._persist_assistant(
+                tenant_id=tenant_id, session_id=session_id,
+                answer=answer, sources=sources,
+                input_tokens=input_tokens, output_tokens=output_tokens,
+                cache=cache,
+            )
 
-        # Q&A audit: record the turn's content into the operation history
-        # (kb_audit_log, action kb.query). Best-effort, after the response
-        # data is durable — see _record_query_audit.
-        await self._record_query_audit(
-            context=context,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            session_id=session_id,
-            question=request.question,
-            answer=answer,
-            sources=sources,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
+            # Q&A audit: record the turn's content into the operation history
+            # (kb_audit_log, action kb.query). Best-effort, after the response
+            # data is durable — see _record_query_audit.
+            await self._record_query_audit(
+                context=context,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                session_id=session_id,
+                question=request.question,
+                answer=answer,
+                sources=sources,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+        except Exception as exc:
+            await self._finish_query_work(
+                work=query_work,
+                owner_id=query_work_owner,
+                epoch=query_work_epoch,
+                result={"status": "error", "error": str(exc)},
+            )
+            raise
+        await self._finish_query_work(
+            work=query_work,
+            owner_id=query_work_owner,
+            epoch=query_work_epoch,
+            result={"status": "done"},
         )
 
         # 8. build response (session_id may have been newly created).
@@ -1988,22 +2656,63 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         }
 
         # 3-4. persist user message + Valkey cache (mirror Query).
+        # S3-KB-CONTROL: Retrieve also writes messages, so it is a new
+        # acceptance with the same fence/QUERY-work treatment as Query.
+        query_work: dict[str, Any] | None = None
+        query_work_owner = self._query_work_owner
+        query_work_epoch = 1
         if self._pool is not None:
-            async with self._pool.acquire() as conn:
-                async with conn.transaction():
-                    await message_repo.create_session_in_tx(
-                        conn,
-                        tenant_id=tenant_id,
-                        kb_id=kb_id,
-                        session_id=session_id,
-                    )
-                    await message_repo.insert_message_in_tx(
-                        conn,
-                        tenant_id=tenant_id,
-                        session_id=session_id,
-                        role="user",
-                        content=request.question,
-                    )
+            try:
+                async with self._pool.acquire() as conn:
+                    async with conn.transaction():
+                        fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                            conn,
+                            tenant_id=tenant_id,
+                            scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                        )
+                        if str(fence.get("state")) != "OPEN":
+                            raise tenant_lifecycle_repo.TenantClosingError(
+                                "tenant is closing; new Retrieve is rejected"
+                            )
+                        query_work = (
+                            await tenant_lifecycle_repo.claim_tenant_work_in_tx(
+                                conn,
+                                tenant_id=tenant_id,
+                                work_kind="QUERY",
+                                original_id=str(uuid.uuid4()),
+                                owner_id=query_work_owner,
+                                epoch=query_work_epoch,
+                            )
+                        )
+                        if query_work.get("_outcome") == "closing":
+                            raise tenant_lifecycle_repo.TenantClosingError(
+                                "tenant is closing; new Retrieve is rejected"
+                            )
+                        if query_work.get("_outcome") not in (
+                            "claimed",
+                            "claimed_takeover",
+                        ):
+                            context.abort(
+                                grpc.StatusCode.FAILED_PRECONDITION,
+                                "QUERY_WORK_NOT_ACCEPTED",
+                            )
+                            return
+                        await message_repo.create_session_in_tx(
+                            conn,
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            session_id=session_id,
+                        )
+                        await message_repo.insert_message_in_tx(
+                            conn,
+                            tenant_id=tenant_id,
+                            session_id=session_id,
+                            role="user",
+                            content=request.question,
+                        )
+            except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+                _abort_tenant_gate(context, gate_exc)
+                return
 
         cache = self._session_cache_factory()
         if cache is not None:
@@ -2112,6 +2821,20 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                     cache=cache,
                     error=e,
                 )
+                await self._finish_query_work(
+                    work=query_work,
+                    owner_id=query_work_owner,
+                    epoch=query_work_epoch,
+                    result={"status": "error", "error": str(e)},
+                )
+                raise
+            except asyncio.CancelledError:
+                await self._finish_query_work(
+                    work=query_work,
+                    owner_id=query_work_owner,
+                    epoch=query_work_epoch,
+                    result={"status": "cancelled"},
+                )
                 raise
 
         async for ev in _stream_with_failure_trail():
@@ -2154,25 +2877,40 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 )
 
         # 9. Persist assistant message + Valkey cache (mirror Query).
-        await self._persist_assistant(
-            tenant_id=tenant_id, session_id=session_id,
-            answer=answer, sources=final_sources,
-            input_tokens=final_input_tokens, output_tokens=final_output_tokens,
-            cache=cache,
-        )
+        try:
+            await self._persist_assistant(
+                tenant_id=tenant_id, session_id=session_id,
+                answer=answer, sources=final_sources,
+                input_tokens=final_input_tokens, output_tokens=final_output_tokens,
+                cache=cache,
+            )
 
-        # Q&A audit (mirror Query): record the streamed turn's content into
-        # the operation history. Best-effort — the stream is already complete.
-        await self._record_query_audit(
-            context=context,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            session_id=session_id,
-            question=request.question,
-            answer=answer,
-            sources=final_sources,
-            input_tokens=final_input_tokens,
-            output_tokens=final_output_tokens,
+            # Q&A audit (mirror Query): record the streamed turn's content into
+            # the operation history. Best-effort — the stream is already complete.
+            await self._record_query_audit(
+                context=context,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                session_id=session_id,
+                question=request.question,
+                answer=answer,
+                sources=final_sources,
+                input_tokens=final_input_tokens,
+                output_tokens=final_output_tokens,
+            )
+        except Exception as exc:
+            await self._finish_query_work(
+                work=query_work,
+                owner_id=query_work_owner,
+                epoch=query_work_epoch,
+                result={"status": "error", "error": str(exc)},
+            )
+            raise
+        await self._finish_query_work(
+            work=query_work,
+            owner_id=query_work_owner,
+            epoch=query_work_epoch,
+            result={"status": "done"},
         )
 
     async def _persist_assistant(
@@ -2680,6 +3418,21 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             # transaction as the delete + audit so the audit row and the
             # destructive write commit atomically.
             async with conn.transaction():
+                # S3-KB-CONTROL: session/message deletion is a destructive
+                # write; ordinary foreground calls are rejected under CLOSING
+                # so a RETAIN freeze cannot be bypassed.
+                fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                    conn,
+                    tenant_id=request.tenant_id,
+                    scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                )
+                if str(fence.get("state")) != "OPEN":
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "TENANT_CLOSING: DeleteSession is rejected while the "
+                        "tenant is closing",
+                    )
+                    return
                 session_row = await message_repo.get_session(
                     conn,
                     tenant_id=request.tenant_id,
@@ -2854,6 +3607,19 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 from app.repositories import outbox as outbox_repo
 
                 async with conn.transaction():
+                    # S3-KB-CONTROL: a reparse creates a new parse task and
+                    # outbox event, so it is a new acceptance serialized with
+                    # Fence. A replay of an already pending/completed task
+                    # returned above without writing.
+                    fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                        conn,
+                        tenant_id=tenant_id,
+                        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                    )
+                    if str(fence.get("state")) != "OPEN":
+                        raise tenant_lifecycle_repo.TenantClosingError(
+                            "tenant is closing; ReparseDocument is rejected"
+                        )
                     updated = await document_repo.reset_for_reparse_in_tx(
                         conn,
                         tenant_id=tenant_id,
@@ -2968,6 +3734,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                                 "task_id": task_id,
                             },
                         )
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
         except Exception:
             # failure audit doc.reparse (plan §6.3): the business rejections
             # listed above are recorded; the replay branch returns (not an
@@ -3022,6 +3791,20 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         transaction back before the failure audit lands in its own tx.
         """
         from app.repositories import outbox as outbox_repo
+
+        # S3-KB-CONTROL: a full rebuild creates a new execution and may
+        # recreate the collection; it must serialize with the tenant fence.
+        # Rechecked here because both RebuildKB and UpdateKBConfig can reach
+        # this shared helper from an already-started outer transaction.
+        fence = await tenant_lifecycle_repo.lock_tenant_fence(
+            conn,
+            tenant_id=tenant_id,
+            scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+        )
+        if str(fence.get("state")) != "OPEN":
+            raise tenant_lifecycle_repo.TenantClosingError(
+                "tenant is closing; rebuild is rejected"
+            )
 
         # Conditional active→rebuilding: the authoritative mutual
         # exclusion. A concurrent rebuild (or any state change between
@@ -3230,6 +4013,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         idem_key=idem_key,
                         actor=actor,
                     )
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
         except Exception:
             # failure audit kb.rebuild (plan §6.3): business rejections are
             # recorded; the replay branch returns (not an exception) and the
@@ -3597,6 +4383,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         try:
             async with self._pool.acquire() as conn:
                 async with conn.transaction():
+                    fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                        conn,
+                        tenant_id=tenant_id,
+                        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                    )
                     # 3a. idempotency replay: the recorded result carries the
                     # config row + the paired rebuild ref (None when the
                     # change did not touch the embedding settings).
@@ -3624,6 +4415,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         return kb_pb.UpdateKBConfigResponse(
                             config=_kb_config_msg(tenant_id, kb_id, result["config"]),
                             rebuild_task=rebuild_ref_pb,
+                        )
+
+                    # Fence rejects new config/rebuild work, not replay of an
+                    # already-completed original command.
+                    if str(fence.get("state")) != "OPEN":
+                        raise tenant_lifecycle_repo.TenantClosingError(
+                            "tenant is closing; UpdateKBConfig is rejected"
                         )
 
                     # 3b. KB gate: missing (or tenant-filter-hidden) → NOT_FOUND;
@@ -3782,6 +4580,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                             "rebuild_task": rebuild_ref_dict,
                         },
                     )
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
         except Exception:
             # failure audit kb.config.update (plan §6.3): business
             # rejections (404/409/412) are recorded; INVALID_ARGUMENT never
@@ -3873,6 +4674,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         try:
             async with self._pool.acquire() as conn:
                 async with conn.transaction():
+                    fence = await tenant_lifecycle_repo.lock_tenant_fence(
+                        conn,
+                        tenant_id=tenant_id,
+                        scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                    )
                     # 2a. idempotency replay: return the recorded KB row
                     existing = await operation_repo.find_by_idempotency_key(
                         conn,
@@ -3885,6 +4691,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         if isinstance(result, str):
                             result = json.loads(result)
                         return _kb_row_to_pb(result)
+
+                    if str(fence.get("state")) != "OPEN":
+                        raise tenant_lifecycle_repo.TenantClosingError(
+                            "tenant is closing; UpdateKBPermissions is rejected"
+                        )
 
                     # 2b. KB existence check (deleted KB → NOT_FOUND)
                     kb_row = await kb_repo.get_kb(
@@ -3974,6 +4785,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         operation_id=str(task_row["id"]),
                         result=kb_row,
                     )
+        except tenant_lifecycle_repo.TenantLifecycleError as gate_exc:
+            _abort_tenant_gate(context, gate_exc)
+            raise  # unreachable after abort
         except Exception:
             # failure audit kb.permissions.update (plan §6.3): the 404
             # business rejection is recorded. The business tx has already
