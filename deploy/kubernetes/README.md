@@ -78,6 +78,7 @@ cp deploy/kubernetes/kb.yaml.template .work/deploy/kb.yaml
 7. 命名空间不是 `ani-platform` 时，替换所有资源的 `namespace:` 字段，并同步 RustFS 预签名地址（`RUSTFS_ENDPOINT` / `RUSTFS_PUBLIC_ENDPOINT`）与证书 SAN。
 8. S3-KB-CONTROL 启用前：`KB_TENANT_SCOPE_KEY` 必须与 Gov `close-owners.json` 中 `owner_service="kb"` 行的 `scope_key` 一致（预检、Fence、Drain、Dispose 均核对该值）。PURGE 还需按现场历史签发上限和实测 PUT 时长填写 `KB_UPLOAD_CLOSE_LEGACY_MAX_TTL_SECONDS` / `KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_SECONDS` 并将 `KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_VERIFIED` 置 `true`；未验证时保持默认 `0/0/false`，预检会返回 `UPLOADS_NOT_QUIESCED` 而不是先关户。
 9. 复制 NetworkPolicy 模板并核对：`cp deploy/kubernetes/kb-networkpolicy.yaml.template .work/deploy/kb-networkpolicy.yaml`。将 `metadata.namespace`、`spec.podSelector.matchLabels.app` 与主清单中的 kb-service Namespace/Pod label 对齐；确认 `ani-system` 命名空间带 `kubernetes.io/metadata.name` 标签（Kubernetes 1.21+ 自动添加），并确认 governance Pod 实际带 `app.kubernetes.io/name=ani-governance`（当前 Chart 的 selector label）。现场若使用不同 governance label，必须先改策略，不能直接启用 lifecycle。
+10. S3-KB-DATA 处置（`DisposeTenantKB`）按原 KB 行、KB_CREATE 目标和 RustFS `{kb_id}/` 前缀逐项清理。RustFS bucket 应保持未启用 versioning：当前适配器无法清除 noncurrent 版本/delete marker，启用或暂停 versioning 时预检返回 `OBJECT_VERSION_RETIREMENT_UNSUPPORTED`，Dispose 保持 BLOCKED 并保留源数据；不要把一次当前版本删除当作完整清理。历史 KB 缺 `vector_store_id` 时，只用原 KB ID + 当前已核 Milvus 后端 + `kb_{kb_id去连字符}` 定向确认；无法确认时保持 `ORIGINAL_TARGET_UNKNOWN`，不按空库继续。
 
 ## 4. 应用并检查
 

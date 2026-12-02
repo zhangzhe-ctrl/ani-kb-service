@@ -254,9 +254,11 @@ def _start_grpc_server(
         ),
         server,
     )
-    # S3-KB-CONTROL: trusted governance:tenant-space lifecycle surface,
-    # sharing the same connection/client infrastructure as KBService.
-    lifecycle_service = TenantLifecycleService(pool=pool)
+    # S3-KB-CONTROL/S3-KB-DATA: trusted governance:tenant-space lifecycle
+    # surface, sharing the same connection/client infrastructure as KBService.
+    lifecycle_service = TenantLifecycleService(
+        pool=pool, session_cache=session_cache
+    )
     lifecycle_grpc.add_TenantKBLifecycleServiceServicer_to_server(
         TenantKBLifecycleServicer(lifecycle_service), server
     )
@@ -266,20 +268,22 @@ def _start_grpc_server(
 
 
 async def _run_drain_reconciler(service: TenantLifecycleService) -> None:
-    """Advance accepted DrainTenantKB commands to their real terminal state.
+    """Advance accepted Drain/Dispose lifecycle commands.
 
     Drain cannot report DRAINED until every original KB_CREATE collection
     result, parse/rebuild/query work and signed upload window is converged.
-    GetComponentCommand is read-only, so this worker (not Get) performs the
-    periodic re-evaluation.
+    DisposeTenantKB must then finish the persisted per-KB catalog/vector/
+    object phases after a process restart. GetComponentCommand stays
+    read-only, so this worker performs the periodic re-evaluation/continuation.
     """
     while True:
         try:
             await service.reconcile_drains()
+            await service.reconcile_disposals()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — one bad tenant must not stop others
-            logger.exception("tenant lifecycle drain reconciler failed")
+            logger.exception("tenant lifecycle reconciler failed")
         await asyncio.sleep(5.0)
 
 

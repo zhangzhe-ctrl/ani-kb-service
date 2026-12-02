@@ -34,6 +34,7 @@ from app.rag_engine.client import RagEngineError
 from app.repositories import audit as audit_repo
 from app.repositories import chunk as chunk_repo
 from app.repositories import document as document_repo
+from app.repositories import kb_disposal as kb_disposal_repo
 from app.repositories import knowledge_base as kb_repo
 from app.repositories import message as message_repo
 from app.repositories import operation as operation_repo
@@ -1268,6 +1269,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         #    the delete. 404 failure audit: skipped — a missing KB row cannot
         #    satisfy the kb_audit_log.kb_id FK, and there is no meaningful
         #    before_state to record (deviation logged in the P1 plan, B8 §6.3).
+        disposal_item: dict[str, Any] | None = None
         async with self._pool.acquire() as conn:
             async with conn.transaction():
                 fence = await tenant_lifecycle_repo.lock_tenant_fence(
@@ -1310,9 +1312,32 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                     before_state=_kb_audit_snapshot(kb_row),
                     after_state=None,
                 )
+                # S3-KB-DATA: persist the external target identity BEFORE the
+                # catalog cascade. Ordinary DeleteKB remains best-effort, but
+                # a later tenant close must be able to finish Milvus/RustFS
+                # cleanup after kb_documents/kb_sessions/kb_chunks are gone.
+                try:
+                    disposal_item = (
+                        await kb_disposal_repo.reserve_ordinary_delete_in_tx(
+                            conn, tenant_id=tenant_id, kb_row=kb_row
+                        )
+                    )
+                except kb_disposal_repo.DisposalConflictError as conflict:
+                    context.abort(
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        f"DISPOSAL_INTENT_CONFLICT: {conflict}",
+                    )
+                    return  # unreachable; for type checkers
                 deleted = await kb_repo.delete_kb_cascade(
                     conn, tenant_id=tenant_id, kb_id=kb_id
                 )
+                if deleted:
+                    await kb_disposal_repo.mark_catalog_disposed_in_tx(
+                        conn,
+                        tenant_id=tenant_id,
+                        kb_id=kb_id,
+                        result_ref=f"kb-delete:{tenant_id}:{kb_id}",
+                    )
         if not deleted:
             context.abort(grpc.StatusCode.NOT_FOUND, "knowledge base not found")
             return
@@ -1337,16 +1362,97 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
 
         # 2. D1 向量自管（issue-056）：直连 Milvus 删 collection — best-effort.
         # vector_store_id 现存的是 collection 名（CreateKB 落库的
-        # "kb_{kb_id}" 派生名）。
-        vector_store_id = str(kb_row.get("vector_store_id") or "")
-        if not vector_store_id:
+        # "kb_{kb_id}" 派生名）。S3-KB-DATA: use the target persisted before
+        # the cascade so a historical missing column / in-flight KB_CREATE is
+        # not mistaken for "nothing to clean".
+        disposal_target = str(
+            (disposal_item or {}).get("vector_store_id")
+            or kb_row.get("vector_store_id")
+            or ""
+        ).strip()
+        disposal_error = str((disposal_item or {}).get("last_error") or "")
+        vector_unresolved = any(
+            code in disposal_error
+            for code in (
+                kb_disposal_repo.ORIGINAL_TARGET_CONFLICT,
+                kb_disposal_repo.ORIGINAL_TARGET_UNKNOWN,
+                tenant_lifecycle_repo.KB_CREATE_IN_PROGRESS,
+                tenant_lifecycle_repo.KB_CREATE_RESULT_UNKNOWN,
+            )
+        )
+
+        async def _record_ordinary_phase(
+            *, vector_phase: str | None = None,
+            object_phase: str | None = None,
+            last_error: str | None = None,
+        ) -> None:
+            if disposal_item is None:
+                return
+            try:
+                async with self._pool.acquire() as conn:
+                    async with conn.transaction():
+                        if vector_phase == "DONE":
+                            await kb_disposal_repo.mark_vector_disposed_in_tx(
+                                conn,
+                                tenant_id=tenant_id,
+                                kb_id=kb_id,
+                                require_no_close=True,
+                            )
+                        elif vector_phase == "BLOCKED":
+                            await kb_disposal_repo.mark_vector_blocked_in_tx(
+                                conn,
+                                tenant_id=tenant_id,
+                                kb_id=kb_id,
+                                last_error=(
+                                    last_error
+                                    or kb_disposal_repo.VECTOR_DISPOSAL_FAILED
+                                ),
+                                require_no_close=True,
+                            )
+                        if object_phase == "DONE":
+                            await kb_disposal_repo.mark_object_disposed_in_tx(
+                                conn,
+                                tenant_id=tenant_id,
+                                kb_id=kb_id,
+                                require_no_close=True,
+                            )
+                        elif object_phase == "BLOCKED":
+                            await kb_disposal_repo.mark_object_blocked_in_tx(
+                                conn,
+                                tenant_id=tenant_id,
+                                kb_id=kb_id,
+                                last_error=(
+                                    last_error
+                                    or kb_disposal_repo.OBJECT_DISPOSAL_FAILED
+                                ),
+                                require_no_close=True,
+                            )
+            except Exception as exc:  # noqa: BLE001 — best-effort journal
+                logger.warning(
+                    "kb-service: DeleteKB kb_id=%s disposal journal update "
+                    "failed (best-effort): %s %s", kb_id, exc, corr_ctx,
+                )
+
+        if vector_unresolved:
+            logger.warning(
+                "kb-service: DeleteKB kb_id=%s deferred vector cleanup: %s %s",
+                kb_id, disposal_error, corr_ctx,
+            )
+            await _record_ordinary_phase(
+                vector_phase="BLOCKED", last_error=disposal_error
+            )
+        elif not disposal_target:
             logger.warning(
                 "kb-service: DeleteKB kb_id=%s has no persisted vector_store_id; "
                 "skipping Milvus collection cleanup %s", kb_id, corr_ctx,
             )
+            await _record_ordinary_phase(
+                vector_phase="BLOCKED",
+                last_error=kb_disposal_repo.ORIGINAL_TARGET_UNKNOWN,
+            )
         else:
             try:
-                await self._vector_store.drop_collection(name=vector_store_id)
+                await self._vector_store.drop_collection(name=disposal_target)
             except VectorStoreError as e:
                 # best-effort: KB is already soft-deleted; vector cleanup can be
                 # retried by a reconciler.
@@ -1354,6 +1460,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                     "kb-service: DeleteKB kb_id=%s Milvus collection cleanup failed "
                     "(best-effort): %s %s", kb_id, e, corr_ctx,
                 )
+                await _record_ordinary_phase(
+                    vector_phase="BLOCKED",
+                    last_error=f"{kb_disposal_repo.VECTOR_DISPOSAL_FAILED}: {e}",
+                )
+            else:
+                await _record_ordinary_phase(vector_phase="DONE")
 
         # 3. D1 对象自管（issue-059, ADR §D1-删除）：删全前缀 {kb_id}/ — best-effort.
         # 覆盖该 KB 下所有文档正本 + 图片产物（两路径都挂 {kb_id}/ 前缀，
@@ -1365,6 +1477,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 "kb-service: DeleteKB kb_id=%s object cleanup failed "
                 "(best-effort): %s %s", kb_id, e, corr_ctx,
             )
+            await _record_ordinary_phase(
+                object_phase="BLOCKED",
+                last_error=f"{kb_disposal_repo.OBJECT_DISPOSAL_FAILED}: {e}",
+            )
+        else:
+            await _record_ordinary_phase(object_phase="DONE")
 
         return empty_pb2.Empty()
 

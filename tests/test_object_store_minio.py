@@ -66,7 +66,8 @@ class _FakeMinioClient:
     """Recording fake of the minio SDK surface RustfsObjectStore uses."""
 
     def __init__(self, *, stat=None, stat_exc=None, presign_exc=None,
-                 put_exc=None, remove_exc=None, list_exc=None, objects=None):
+                 put_exc=None, remove_exc=None, list_exc=None, objects=None,
+                 versioning_status=None, versioning_exc=None):
         self.calls: list[tuple] = []
         self._stat = stat
         self._stat_exc = stat_exc
@@ -75,6 +76,8 @@ class _FakeMinioClient:
         self._remove_exc = remove_exc
         self._list_exc = list_exc
         self._objects = objects or []
+        self._versioning_status = versioning_status
+        self._versioning_exc = versioning_exc
 
     def presigned_put_object(self, bucket, key, expires):
         self.calls.append(("presigned_put_object", bucket, key, expires))
@@ -113,6 +116,17 @@ class _FakeMinioClient:
         return [  # mimic the SDK's lazy iterator of object records
             _FakeObject(name) for name in self._objects if name.startswith(prefix or "")
         ]
+
+    def get_bucket_versioning(self, bucket):
+        self.calls.append(("get_bucket_versioning", bucket))
+        if self._versioning_exc is not None:
+            raise self._versioning_exc
+        return _FakeVersioning(self._versioning_status)
+
+
+class _FakeVersioning:
+    def __init__(self, status):
+        self.status = status
 
 
 class _FakeObject:
@@ -452,6 +466,33 @@ async def test_remove_objects_by_prefix_list_failure_wraps():
     with pytest.raises(ObjectStoreError) as exc:
         await store.remove_objects_by_prefix(prefix="p/")
     assert "list" in str(exc.value)
+    assert exc.value.__cause__ is not None
+
+
+@pytest.mark.asyncio
+async def test_bucket_versioning_state_maps_sdk_status():
+    """Disposal uses this to refuse a versioned bucket: deleting current keys
+    leaves noncurrent versions/delete markers that this adapter cannot
+    retire."""
+    for status, expected in (
+        ("Enabled", "Enabled"),
+        ("Suspended", "Suspended"),
+        (None, "Off"),
+    ):
+        internal = _FakeMinioClient(versioning_status=status)
+        store = _make_store(client=internal)
+        assert await store.bucket_versioning_state() == expected
+        assert internal.calls == [("get_bucket_versioning", BUCKET)]
+
+
+@pytest.mark.asyncio
+async def test_bucket_versioning_state_failure_wraps():
+    internal = _FakeMinioClient(versioning_exc=RuntimeError("boom"))
+    store = _make_store(client=internal)
+
+    with pytest.raises(ObjectStoreError) as exc:
+        await store.bucket_versioning_state()
+    assert "versioning" in str(exc.value)
     assert exc.value.__cause__ is not None
 
 

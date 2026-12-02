@@ -4,10 +4,9 @@ Implements the trusted governance:tenant-space surface:
   CheckTenantKBDisposition, FenceTenantKB, DrainTenantKB, DisposeTenantKB,
   GetComponentCommand.
 
-The service owns only the stop-write/gate/precheck/drain entry points. The
-catalog/vector/object disposal core is S3-KB-DATA: DisposeTenantKB here
-enforces the frozen Fence/Drain/retention preconditions and then reports
-``KB_DISPOSAL_NOT_IMPLEMENTED`` instead of pretending data was retired.
+The service owns the stop-write/gate/precheck/drain entry points and hands
+DisposeTenantKB to the S3-KB-DATA catalog/vector/object disposal core
+(``app.services.kb_disposal``). It never reports RETIRED itself.
 
 External calls (Milvus has_collection, object listing) never run inside a DB
 transaction. All acceptance/gate writes run on the caller's connection and
@@ -34,7 +33,9 @@ from app.object_store import (
     RustfsObjectStore,
     get_default_object_store,
 )
+from app.repositories import kb_disposal as disposal_repo
 from app.repositories import tenant_lifecycle as repo
+from app.services.kb_disposal import KBDisposalService
 from app.vector_store import (
     MilvusVectorStore,
     VectorStoreError,
@@ -269,6 +270,7 @@ class TenantLifecycleService:
         pool: Any | None = None,
         vector_store: MilvusVectorStore | None = None,
         object_store: RustfsObjectStore | None = None,
+        session_cache: Any | None = None,
     ) -> None:
         self._pool = pool
         self._vector_store = (
@@ -276,6 +278,14 @@ class TenantLifecycleService:
         )
         self._object_store = (
             object_store if object_store is not None else get_default_object_store()
+        )
+        # S3-KB-DATA: real catalog/vector/object disposal core behind
+        # DisposeTenantKB. It shares this service's pool and owner clients.
+        self._disposal = KBDisposalService(
+            pool=pool,
+            vector_store=self._vector_store,
+            object_store=self._object_store,
+            session_cache=session_cache,
         )
 
     # ── upload quiescence ───────────────────────────────────────────────────
@@ -359,6 +369,9 @@ class TenantLifecycleService:
                 issues = await repo.list_pending_upload_issues(
                     conn, tenant_id=resource_tenant_id
                 )
+                items = await disposal_repo.list_disposal_items(
+                    conn, tenant_id=resource_tenant_id
+                )
         except Exception:  # noqa: BLE001 — owner query unknown, never empty
             logger.exception(
                 "tenant lifecycle: KB disposition inventory failed for %s",
@@ -381,7 +394,9 @@ class TenantLifecycleService:
             w for w in works if str(w.get("state") or "") in _ACTIVE_WORK_STATES
         ]
 
-        asset_count = len(kbs) + int(docs_count) + len(issues) + len(active_work)
+        asset_count = (
+            len(kbs) + int(docs_count) + len(issues) + len(active_work) + len(items)
+        )
         unknown = False
         reason_code = ""
 
@@ -471,12 +486,76 @@ class TenantLifecycleService:
             elif outcome == "UNKNOWN":
                 mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
 
+        # Existing disposal records (including ordinary DeleteKB history that
+        # predates this close) are part of the inventory. An unresolved target
+        # or an identity conflict is never folded into "empty".
+        for item in items:
+            if (
+                str(item.get("vector_create_outcome") or "") == "UNKNOWN"
+                or not item.get("vector_identity_source")
+            ):
+                mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+            if disposal_repo.ORIGINAL_TARGET_CONFLICT in str(
+                item.get("last_error") or ""
+            ):
+                mark_unknown(disposal_repo.ORIGINAL_TARGET_CONFLICT)
+
+        # A create that was confirmed cancelled/absent with no KB row never
+        # exposed a collection or upload; it does not count as object history.
+        work_requires_upload_bound = any(
+            not (
+                str(w.get("kind") or "") == "KB_CREATE"
+                and (
+                    str(w.get("create_outcome") or "") == "ABSENT"
+                    or str(w.get("create_stage") or "")
+                    == "CANCELLED_BEFORE_CREATE"
+                )
+            )
+            for w in works
+        )
+        has_upload_capable_asset = bool(
+            kbs or int(docs_count) > 0 or issues or items or work_requires_upload_bound
+        )
+
+        # A versioned bucket leaves noncurrent versions/delete markers that
+        # the current RustFS adapter cannot retire. This is a known capability
+        # gap, not an unknown query result.
+        versioning_unsupported = False
+        if disposition_name == "PURGE" and has_upload_capable_asset:
+            checker = (
+                getattr(self._object_store, "bucket_versioning_state", None)
+                if self._object_store is not None
+                else None
+            )
+            if checker is None:
+                mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+            else:
+                try:
+                    versioning = str(await checker())
+                except Exception:  # noqa: BLE001 — capability query unknown
+                    mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                else:
+                    if versioning in ("Enabled", "Suspended"):
+                        versioning_unsupported = True
+                    elif versioning != "Off":
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+
         if unknown:
             return lp_pb.CheckTenantKBDispositionResponse(
                 supported=False,
                 reason_code=reason_code or repo.ORIGINAL_TARGET_UNKNOWN,
                 asset_count=asset_count,
                 unknown=True,
+                checked_at=_ts(checked_at),
+            )
+        if versioning_unsupported:
+            return lp_pb.CheckTenantKBDispositionResponse(
+                supported=False,
+                reason_code=(
+                    disposal_repo.OBJECT_VERSION_RETIREMENT_UNSUPPORTED
+                ),
+                asset_count=asset_count,
+                unknown=False,
                 checked_at=_ts(checked_at),
             )
 
@@ -492,11 +571,12 @@ class TenantLifecycleService:
             )
 
         # PURGE: both object and vector sides must be available, and every
-        # old signed-upload window must have a verified bound. A tenant with
-        # no KB row/issue can never have had an upload, so it needs no window.
+        # old signed-upload window must have a verified bound. A KB identity
+        # (row/issue/item, or an original create that could have produced a
+        # collection) means a signed URL may exist.
         supported = True
         reason = ""
-        if kbs or issues or works:
+        if has_upload_capable_asset:
             ok, _ttl, _duration = self._upload_close_config()
             if not ok:
                 supported = False
@@ -571,68 +651,20 @@ class TenantLifecycleService:
                 accepted = await repo.accept_command_in_tx(
                     conn, command=normalized, action="DISPOSE"
                 )
-                if accepted.get("phase") in (
-                    "SUCCEEDED",
-                    "REVIEW",
-                    "TERMINATED",
-                    "CANCELLED",
-                ):
+                if repo.command_is_terminal(accepted):
                     return _result_pb(accepted)
-                fence = await repo.get_tenant_fence(
-                    conn,
-                    tenant_id=normalized["tenant_id"],
-                    scope_key=normalized["scope_key"],
-                )
-                retention_until = (
-                    _as_utc(fence.get("retention_until")) if fence else None
-                )
-                if retention_until is not None and retention_until > _utcnow():
-                    result = await repo.update_command_result_in_tx(
-                        conn,
-                        command_id=str(accepted["command_id"]),
-                        phase="BLOCKED",
-                        owner_phase="WAIT_RETENTION",
-                        reason_code=repo.RETENTION_PERIOD_ACTIVE,
-                        reason_message=(
-                            "retention_until has not elapsed; source data is "
-                            "kept"
-                        ),
-                        retryable=True,
-                    )
-                elif not await repo.has_succeeded_drain(
-                    conn,
-                    tenant_id=normalized["tenant_id"],
-                    scope_key=normalized["scope_key"],
-                    operation_id=normalized["operation_id"],
-                ):
-                    result = await repo.update_command_result_in_tx(
-                        conn,
-                        command_id=str(accepted["command_id"]),
-                        phase="BLOCKED",
-                        owner_phase="WAIT_DRAIN",
-                        reason_code=repo.DEPENDENCIES_NOT_DRAINED,
-                        reason_message="DrainTenantKB has not completed",
-                        retryable=True,
-                    )
-                else:
-                    # S3-KB-CONTROL owns gate/admission only. The actual
-                    # catalog/vector/object disposal core is S3-KB-DATA; never
-                    # report RETIRED here.
-                    result = await repo.update_command_result_in_tx(
-                        conn,
-                        command_id=str(accepted["command_id"]),
-                        phase="BLOCKED",
-                        owner_phase="S3_KB_DATA",
-                        reason_code=repo.KB_DISPOSAL_NOT_IMPLEMENTED,
-                        reason_message=(
-                            "KB disposal core is delivered by S3-KB-DATA"
-                        ),
-                        retryable=False,
-                        result_ref="s3-kb-data",
-                    )
-                if result is None:
-                    result = accepted
-        return _result_pb(result)
+        # S3-KB-DATA: the real catalog/vector/object disposal core. It loads
+        # the frozen close command/fence/disposition from the database; the
+        # request itself cannot supply or replace them.
+        result = await self._disposal.process(
+            tenant_id=str(normalized["tenant_id"]),
+            command_id=str(accepted["command_id"]),
+        )
+        return _result_pb(result or accepted)
+
+    async def reconcile_disposals(self) -> int:
+        """Advance accepted DisposeTenantKB commands on the periodic worker."""
+        return await self._disposal.reconcile_disposals()
 
     async def get_command(
         self, *, resource_tenant_id: str, command_id: str

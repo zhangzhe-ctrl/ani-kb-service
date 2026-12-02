@@ -29,6 +29,7 @@ from app.generated.kb.v1 import kb_service_pb2 as kb_pb
 from app.generated.kb.v1 import tenant_lifecycle_pb2 as lp_pb
 from app.generated.kb.v1 import tenant_lifecycle_pb2_grpc as lp_grpc
 from app.outbox.dispatcher import OutboxDispatcher
+from app.repositories import kb_disposal as disposal_repo
 from app.repositories import tenant_lifecycle as repo
 from app.services.tenant_lifecycle import (
     TenantKBLifecycleServicer,
@@ -126,13 +127,17 @@ class _FakeVectorStore:
 class _FakeObjectStore:
     presign_ttl_seconds = 900
 
-    def __init__(self, names=None):
+    def __init__(self, names=None, versioning="Off"):
         self.names = names or []
         self.prefixes: list[str] = []
+        self._versioning = versioning
 
     async def list_object_names(self, *, prefix):
         self.prefixes.append(prefix)
         return list(self.names)
+
+    async def bucket_versioning_state(self):
+        return self._versioning
 
     async def presigned_put_object(self, *, key):
         return f"https://rustfs.example/{key}?sig=x"
@@ -378,6 +383,53 @@ async def test_check_legacy_missing_vector_store_id_is_unknown(monkeypatch):
         pool=_Pool(),
         vector_store=_FakeVectorStore(present=False),
         object_store=_FakeObjectStore(names=[]),
+    )
+    response = await service.check_disposition(
+        resource_tenant_id=TENANT_ID,
+        scope_key=SCOPE,
+        disposition=lp_pb.DATA_DISPOSITION_PURGE,
+    )
+    assert response.supported is False
+    assert response.unknown is True
+    assert response.reason_code == repo.ORIGINAL_TARGET_UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_check_purge_versioned_bucket_is_unsupported(monkeypatch):
+    _patch_check_inventory(
+        monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
+    )
+    service = TenantLifecycleService(
+        pool=_Pool(),
+        vector_store=_FakeVectorStore(present=True),
+        object_store=_FakeObjectStore(names=[], versioning="Enabled"),
+    )
+    response = await service.check_disposition(
+        resource_tenant_id=TENANT_ID,
+        scope_key=SCOPE,
+        disposition=lp_pb.DATA_DISPOSITION_PURGE,
+    )
+    assert response.supported is False
+    assert response.reason_code == (
+        disposal_repo.OBJECT_VERSION_RETIREMENT_UNSUPPORTED
+    )
+    assert response.unknown is False
+
+
+@pytest.mark.asyncio
+async def test_check_purge_versioning_query_unknown_is_unknown(monkeypatch):
+    _patch_check_inventory(
+        monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
+    )
+
+    class _RaisingObjectStore(_FakeObjectStore):
+        async def bucket_versioning_state(self):
+            raise RuntimeError("rustfs unavailable")
+
+    service = TenantLifecycleService(
+        pool=_Pool(),
+        vector_store=_FakeVectorStore(present=True),
+        object_store=_RaisingObjectStore(names=[]),
     )
     response = await service.check_disposition(
         resource_tenant_id=TENANT_ID,
@@ -672,9 +724,15 @@ async def test_dispose_requires_drain_and_does_not_claim_retired(monkeypatch):
     async def accept(conn, *, command, action):
         return _command_row(phase="ACCEPTED")
 
+    async def get_command(conn, *, tenant_id, command_id):
+        row = _command_row(phase="ACCEPTED")
+        row["action"] = "DISPOSE"
+        return row
+
     async def get_fence(conn, *, tenant_id, scope_key=None):
         return {
             "state": "CLOSING",
+            "close_operation_id": OPERATION_ID,
             "fenced_at": datetime.now(timezone.utc),
             "disposition": "PURGE",
             "retention_ref": "policy/ref",
@@ -692,6 +750,7 @@ async def test_dispose_requires_drain_and_does_not_claim_retired(monkeypatch):
         return row
 
     monkeypatch.setattr(repo, "accept_command_in_tx", accept)
+    monkeypatch.setattr(repo, "get_command", get_command)
     monkeypatch.setattr(repo, "get_tenant_fence", get_fence)
     monkeypatch.setattr(repo, "has_succeeded_drain", has_drain)
     monkeypatch.setattr(repo, "update_command_result_in_tx", update)

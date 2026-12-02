@@ -38,11 +38,25 @@ UPLOADS_NOT_QUIESCED = "UPLOADS_NOT_QUIESCED"
 ORIGINAL_TARGET_UNKNOWN = "ORIGINAL_TARGET_UNKNOWN"
 KB_CREATE_IN_PROGRESS = "KB_CREATE_IN_PROGRESS"
 KB_CREATE_RESULT_UNKNOWN = "KB_CREATE_RESULT_UNKNOWN"
-KB_DISPOSAL_NOT_IMPLEMENTED = "KB_DISPOSAL_NOT_IMPLEMENTED"
 DEPENDENCIES_NOT_DRAINED = "DEPENDENCIES_NOT_DRAINED"
 RETENTION_PERIOD_ACTIVE = "RETENTION_PERIOD_ACTIVE"
 
 DEFAULT_WORK_LEASE_SECONDS = 30 * 60
+
+
+def command_is_terminal(command: dict[str, Any]) -> bool:
+    """True when a lifecycle command must keep returning its original result.
+
+    SUCCEEDED/REVIEW/TERMINATED/CANCELLED are final by protocol. A BLOCKED
+    row is final only when it is non-retryable (capability unsupported, e.g.
+    RETENTION_UNSUPPORTED); external failures stay retryable for the close
+    worker.
+    """
+    phase = str(command.get("phase") or "")
+    if phase in ("SUCCEEDED", "REVIEW", "TERMINATED", "CANCELLED"):
+        return True
+    return phase == "BLOCKED" and not bool(command.get("retryable"))
+
 
 _FENCE_COLUMNS = """
     tenant_id, scope_key, state, close_operation_id, disposition,
@@ -1471,7 +1485,10 @@ async def list_kbs_for_disposition(
     await set_tenant_context(conn, tenant_id)
     rows = await conn.fetch(
         """
-        SELECT id, tenant_id, status, vector_store_id, created_at, updated_at
+        SELECT id, tenant_id, name, description, embedding_model, chunk_size,
+               top_k, score_threshold, retrieval_mode,
+               default_inference_service, ocr_enabled, status,
+               vector_store_id, doc_count, created_at, updated_at
           FROM knowledge_bases
          WHERE tenant_id = $1
          ORDER BY created_at ASC

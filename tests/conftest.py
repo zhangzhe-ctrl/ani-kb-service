@@ -31,6 +31,7 @@ def _legacy_tenant_gate_stub(monkeypatch, request):
         yield
         return
 
+    from app.repositories import kb_disposal as disposal_repo
     from app.repositories import tenant_lifecycle as repo
 
     registry: dict[str, dict[str, Any]] = {}
@@ -251,6 +252,54 @@ def _legacy_tenant_gate_stub(monkeypatch, request):
     ):
         return True
 
+    # S3-KB-DATA disposal journal — legacy tests only verify the old
+    # DeleteKB/vector/object cleanup subject, not the new journal. These
+    # benign in-memory stand-ins keep their minimal fake connections valid.
+    async def reserve_ordinary_delete_in_tx(conn, *, tenant_id, kb_row):
+        return {
+            "id": str(uuid.uuid4()),
+            "tenant_id": tenant_id,
+            "kb_id": kb_row.get("id"),
+            "vector_store_id": kb_row.get("vector_store_id"),
+            "vector_create_outcome": "PRESENT",
+            "vector_identity_source": "KB_ROW",
+            "catalog_phase": "PENDING",
+            "vector_phase": "PENDING",
+            "object_phase": "PENDING",
+            "last_error": None,
+            "source_snapshot": {},
+        }
+
+    async def list_disposal_items(conn, *, tenant_id, command_id=None):
+        return []
+
+    async def mark_catalog_disposed_in_tx(conn, *, tenant_id, kb_id, result_ref=None):
+        return {}
+
+    async def mark_catalog_blocked_in_tx(conn, *, tenant_id, kb_id, last_error):
+        return {}
+
+    async def mark_vector_disposed_in_tx(
+        conn, *, tenant_id, kb_id, checked_at=None, require_no_close=False
+    ):
+        return {}
+
+    async def mark_vector_blocked_in_tx(
+        conn, *, tenant_id, kb_id, last_error, checked_at=None,
+        require_no_close=False,
+    ):
+        return {}
+
+    async def mark_object_disposed_in_tx(
+        conn, *, tenant_id, kb_id, require_no_close=False
+    ):
+        return {}
+
+    async def mark_object_blocked_in_tx(
+        conn, *, tenant_id, kb_id, last_error, require_no_close=False
+    ):
+        return {}
+
     for name, replacement in {
         "lock_tenant_fence": lock_tenant_fence,
         "get_tenant_fence": get_tenant_fence,
@@ -278,5 +327,17 @@ def _legacy_tenant_gate_stub(monkeypatch, request):
         "has_succeeded_drain": has_succeeded_drain,
     }.items():
         monkeypatch.setattr(repo, name, replacement)
+
+    for name, replacement in {
+        "reserve_ordinary_delete_in_tx": reserve_ordinary_delete_in_tx,
+        "list_disposal_items": list_disposal_items,
+        "mark_catalog_disposed_in_tx": mark_catalog_disposed_in_tx,
+        "mark_catalog_blocked_in_tx": mark_catalog_blocked_in_tx,
+        "mark_vector_disposed_in_tx": mark_vector_disposed_in_tx,
+        "mark_vector_blocked_in_tx": mark_vector_blocked_in_tx,
+        "mark_object_disposed_in_tx": mark_object_disposed_in_tx,
+        "mark_object_blocked_in_tx": mark_object_blocked_in_tx,
+    }.items():
+        monkeypatch.setattr(disposal_repo, name, replacement)
 
     yield
