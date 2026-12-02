@@ -2,6 +2,11 @@
 # 敏感凭据（含带密码的 NATS_URL / VALKEY_URL）经 ani-kb-credentials Secret
 # 注入（见 secrets.yaml.template）。kb-service 与 rag-engine 部署在同一命名
 # 空间（示例 ani-platform，按现场调整；命名与镜像名/既有部署约定一致）。
+#
+# S3-KB-CONTROL 强制前提：启用 KB lifecycle 前必须同时应用
+# deploy/kubernetes/kb-networkpolicy.yaml.template（gRPC 只允许 ani-system 的
+# governance Pod；HTTP 只允许 ani-system），并按 README 第 5 节验证。未部署
+# 或 CNI 不执行 NetworkPolicy 时不得启用 KB lifecycle。
 apiVersion: v1
 kind: ConfigMap
 metadata:
