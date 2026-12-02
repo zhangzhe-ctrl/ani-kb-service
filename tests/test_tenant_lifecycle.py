@@ -778,6 +778,102 @@ async def test_delete_kb_rejected_after_fence(monkeypatch):
         await servicer._delete_kb(request, _Ctx())
 
 
+@pytest.mark.asyncio
+async def test_upload_url_reserves_issue_before_presign(monkeypatch):
+    events: list[str] = []
+
+    async def lock(conn, *, tenant_id, scope_key=None):
+        return {"state": "OPEN", "tenant_id": tenant_id}
+
+    async def reserve(conn, **kwargs):
+        events.append("reserve")
+        return {"issue_id": str(uuid.uuid4())}
+
+    async def mark(conn, **kwargs):
+        events.append("mark")
+        return {"issue_id": kwargs["issue_id"], "state": kwargs["state"]}
+
+    class _Store:
+        presign_ttl_seconds = 900
+
+        async def presigned_put_object(self, *, key):
+            events.append("presign")
+            return f"https://rustfs.example/{key}"
+
+    monkeypatch.setattr(repo, "lock_tenant_fence", lock)
+    monkeypatch.setattr(repo, "reserve_upload_issue_in_tx", reserve)
+    monkeypatch.setattr(repo, "mark_upload_issue_in_tx", mark)
+    servicer = KBServiceServicer(
+        pool=_Pool(_GateConn()), object_store=_Store()
+    )
+    request = kb_pb.GetDocumentUploadURLRequest(
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        file_name="a.pdf",
+        file_type="pdf",
+        file_size_bytes=1,
+        idempotency_key=str(uuid.uuid4()),
+    )
+    response = await servicer._get_document_upload_url(request, _Ctx())
+    assert response.upload_url.startswith("https://rustfs.example/")
+    assert events == ["reserve", "presign", "mark"]
+
+
+@pytest.mark.asyncio
+async def test_complete_upload_rejected_after_fence(monkeypatch):
+    _closing_fence(monkeypatch)
+
+    class _Store:
+        presign_ttl_seconds = 900
+
+        async def stat_object(self, *, key):
+            return {"size": 10}
+
+    servicer = KBServiceServicer(
+        pool=_Pool(_GateConn()), object_store=_Store()
+    )
+    request = kb_pb.CompleteDocumentUploadRequest(
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        doc_id=DOC_ID,
+        file_name="a.pdf",
+        file_type="pdf",
+        idempotency_key=str(uuid.uuid4()),
+    )
+    with pytest.raises(RuntimeError, match="TENANT_CLOSING"):
+        await servicer._complete_document_upload(request, _Ctx())
+
+
+@pytest.mark.asyncio
+async def test_rebuild_trigger_rejected_after_fence(monkeypatch):
+    _closing_fence(monkeypatch)
+    servicer = KBServiceServicer(pool=_Pool(_GateConn()))
+    with pytest.raises(repo.TenantClosingError):
+        await servicer._trigger_rebuild_in_tx(
+            _GateConn(),
+            _Ctx(),
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            kb_row=KB_ROW,
+            idem_key=str(uuid.uuid4()),
+            actor=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_update_permissions_rejected_after_fence(monkeypatch):
+    _closing_fence(monkeypatch)
+    servicer = KBServiceServicer(pool=_Pool(_GateConn()))
+    request = kb_pb.UpdateKBPermissionsRequest(
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        idempotency_key=str(uuid.uuid4()),
+        public_read=True,
+    )
+    with pytest.raises(RuntimeError, match="TENANT_CLOSING"):
+        await servicer._update_kb_permissions(request, _Ctx())
+
+
 # ── dispatcher / consumer closure ───────────────────────────────────────────
 
 
