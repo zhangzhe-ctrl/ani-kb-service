@@ -228,6 +228,23 @@ async def get_disposal_item(
     return _item_row(row)
 
 
+async def list_kb_session_ids(
+    conn: asyncpg.Connection, *, tenant_id: str, kb_id: str
+) -> list[str]:
+    """Session ids for the KB-owned query cache keys (before the cascade)."""
+    await set_tenant_context(conn, tenant_id)
+    rows = await conn.fetch(
+        """
+        SELECT id
+          FROM kb_sessions
+         WHERE tenant_id = $1 AND kb_id = $2
+        """,
+        _uuid(tenant_id),
+        _uuid(kb_id),
+    )
+    return [str(r["id"]) for r in rows]
+
+
 # ── target reservation ──────────────────────────────────────────────────────
 
 

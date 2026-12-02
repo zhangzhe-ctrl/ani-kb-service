@@ -1270,6 +1270,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         #    satisfy the kb_audit_log.kb_id FK, and there is no meaningful
         #    before_state to record (deviation logged in the P1 plan, B8 §6.3).
         disposal_item: dict[str, Any] | None = None
+        session_ids: list[str] = []
         async with self._pool.acquire() as conn:
             async with conn.transaction():
                 fence = await tenant_lifecycle_repo.lock_tenant_fence(
@@ -1328,6 +1329,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         f"DISPOSAL_INTENT_CONFLICT: {conflict}",
                     )
                     return  # unreachable; for type checkers
+                # Session ids are gone after the cascade; capture them now so
+                # the KB-owned Valkey keys can be DELeted without FLUSHDB.
+                session_ids = await kb_disposal_repo.list_kb_session_ids(
+                    conn, tenant_id=tenant_id, kb_id=kb_id
+                )
                 deleted = await kb_repo.delete_kb_cascade(
                     conn, tenant_id=tenant_id, kb_id=kb_id
                 )
@@ -1341,6 +1347,21 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         if not deleted:
             context.abort(grpc.StatusCode.NOT_FOUND, "knowledge base not found")
             return
+
+        # The DB sessions are gone; clear the KB-owned query cache entries
+        # best-effort (cache is auxiliary, never a completion condition). No
+        # FLUSHDB / cross-tenant key scan.
+        if session_ids:
+            try:
+                cache = self._session_cache_factory()
+                if cache is not None:
+                    for session_id in session_ids:
+                        await cache.delete_session(session_id=session_id)
+            except Exception as exc:  # noqa: BLE001 — cache is best-effort
+                logger.warning(
+                    "kb-service: DeleteKB kb_id=%s session cache cleanup "
+                    "failed (best-effort): %s %s", kb_id, exc, corr_ctx,
+                )
 
         # C-fix (best-effort): drop this KB's kb.create idempotency replay
         # rows. The create fallback key create_kb:{tenant}:{name} is shared

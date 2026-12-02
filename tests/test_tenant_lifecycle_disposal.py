@@ -1159,6 +1159,13 @@ async def test_ordinary_delete_registers_target_before_catalog_cascade(
         events.append("cascade")
         return True
 
+    async def session_ids(conn, *, tenant_id, kb_id):
+        return ["session-1"]
+
+    class _Cache:
+        async def delete_session(self, *, session_id):
+            events.append(f"cache:{session_id}")
+
     async def mark_catalog(conn, *, tenant_id, kb_id, result_ref=None):
         events.append("catalog_done")
         return {}
@@ -1194,6 +1201,7 @@ async def test_ordinary_delete_registers_target_before_catalog_cascade(
     monkeypatch.setattr(
         disposal_repo, "reserve_ordinary_delete_in_tx", reserve
     )
+    monkeypatch.setattr(disposal_repo, "list_kb_session_ids", session_ids)
     monkeypatch.setattr(kb_repo, "delete_kb_cascade", cascade)
     monkeypatch.setattr(
         disposal_repo, "mark_catalog_disposed_in_tx", mark_catalog
@@ -1209,7 +1217,10 @@ async def test_ordinary_delete_registers_target_before_catalog_cascade(
     )
 
     servicer = KBServiceServicer(
-        pool=_Pool(), vector_store=_Vector(), object_store=_Object()
+        pool=_Pool(),
+        vector_store=_Vector(),
+        object_store=_Object(),
+        session_cache_factory=lambda: _Cache(),
     )
     await servicer._delete_kb(
         kb_pb.DeleteKBRequest(tenant_id=TENANT_ID, kb_id=KB_ID), _Ctx()
@@ -1219,6 +1230,7 @@ async def test_ordinary_delete_registers_target_before_catalog_cascade(
         "reserve",
         "cascade",
         "catalog_done",
+        "cache:session-1",
         "drop",
         "vector_done",
         "remove",
