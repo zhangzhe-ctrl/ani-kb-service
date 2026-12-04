@@ -61,7 +61,8 @@ def _legacy_tenant_gate_stub(monkeypatch, request):
         return {}
 
     async def claim_tenant_work_in_tx(
-        conn, *, tenant_id, work_kind, original_id, owner_id, epoch
+        conn, *, tenant_id, work_kind, original_id, owner_id, epoch,
+        allow_closing_takeover=False,
     ):
         work_id = str(uuid.uuid4())
         work = {

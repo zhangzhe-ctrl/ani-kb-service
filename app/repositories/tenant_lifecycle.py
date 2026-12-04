@@ -677,12 +677,16 @@ async def claim_tenant_work_in_tx(
     original_id: str,
     owner_id: str,
     epoch: int,
+    allow_closing_takeover: bool = False,
 ) -> dict[str, Any]:
     """Register (or re-claim on redelivery) one unit of real work.
 
     Returns the work row plus ``_outcome``:
       - claimed: a fresh row (or an idempotent same-owner callback)
       - claimed_takeover: a redelivery took over a stale ACCEPTED/RUNNING row
+      - closing_takeover: only with ``allow_closing_takeover`` (PARSE/
+        REBUILD redelivery): the work was accepted before a Fence and this
+        delivery owns the closing close-out (no re-execution)
       - already_done: the work already finished; do not run it again
       - closing: the tenant/work is closing; do not start new execution
       - in_flight: another live worker owns the row
@@ -693,14 +697,71 @@ async def claim_tenant_work_in_tx(
         conn, tenant_id=tenant_id, scope_key=tenant_scope_key()
     )
     if str(fence.get("state")) != "OPEN":
-        return {
-            "work_id": None,
-            "tenant_id": tenant_id,
-            "kind": work_kind,
-            "original_id": original_id,
-            "state": str(fence.get("state")),
-            "_outcome": "closing",
-        }
+        if not allow_closing_takeover:
+            # Callers without a closing close-out (QUERY, KB_CREATE, new
+            # work) must keep refusing execution under a closed tenant.
+            return {
+                "work_id": None,
+                "tenant_id": tenant_id,
+                "kind": work_kind,
+                "original_id": original_id,
+                "state": str(fence.get("state")),
+                "_outcome": "closing",
+            }
+        existing = await conn.fetchrow(
+            f"""
+            SELECT {_WORK_COLUMNS}
+              FROM kb_tenant_work
+             WHERE tenant_id = $1 AND kind = $2 AND original_id = $3
+             FOR UPDATE
+            """,
+            _uuid(tenant_id),
+            work_kind,
+            original_id,
+        )
+        work = _work_row(existing)
+        if work is None:
+            # Never accepted: keep refusing new work under a closed tenant.
+            return {
+                "work_id": None,
+                "tenant_id": tenant_id,
+                "kind": work_kind,
+                "original_id": original_id,
+                "state": str(fence.get("state")),
+                "_outcome": "closing",
+            }
+        state = str(work["state"])
+        if state == "DONE":
+            work["_outcome"] = "already_done"
+            return work
+        if state == "UNKNOWN":
+            work["_outcome"] = "unknown"
+            return work
+        # The work was accepted before the Fence. The original delivery is
+        # gone (JetStream redelivery is the only remaining finisher), so
+        # this delivery takes over the close-out. The epoch bump fences the
+        # previous owner's finish; state stays CLOSING so the consumer
+        # persists the tenant-closing terminal result instead of re-running.
+        new_epoch = int(work.get("epoch") or 0) + 1
+        row = await conn.fetchrow(
+            f"""
+            UPDATE kb_tenant_work
+               SET owner_id = $2,
+                   epoch = $3,
+                   state = 'CLOSING',
+                   lease_until = NULL,
+                   updated_at = now()
+             WHERE work_id = $1
+             RETURNING {_WORK_COLUMNS}
+            """,
+            work["work_id"],
+            owner_id,
+            new_epoch,
+        )
+        taken = _work_row(row)
+        assert taken is not None
+        taken["_outcome"] = "closing_takeover"
+        return taken
     row = await conn.fetchrow(
         f"""
         INSERT INTO kb_tenant_work

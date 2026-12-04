@@ -342,6 +342,9 @@ class RebuildConsumer:
                     original_id=original_id,
                     owner_id=self._work_owner,
                     epoch=1,
+                    # A redelivery may finish work accepted before a Fence;
+                    # it must never start a new rebuild under a closed tenant.
+                    allow_closing_takeover=True,
                 )
 
     async def _finish_work(
@@ -450,6 +453,16 @@ class RebuildConsumer:
                         "rebuild_consumer: failed to close task %s for "
                         "TENANT_CLOSING: %s", task_id, exc,
                     )
+            return
+        if work_outcome == "closing_takeover":
+            logger.info(
+                "rebuild_consumer: tenant %s is closing; taking over the "
+                "redelivered rebuild work to close kb %s and task %s",
+                tenant_id, kb_id, task_id,
+            )
+            await self._close_taken_over_work_for_closing(
+                tenant_id=tenant_id, task_id=task_id, work=work
+            )
             return
         if work_outcome == "already_done":
             logger.warning(
@@ -813,6 +826,33 @@ class RebuildConsumer:
             "kb_restored=%s) %s",
             kb_id, succeeded, len(failed_doc_ids), kb_restored, corr_ctx,
         )
+
+    async def _close_taken_over_work_for_closing(
+        self, *, tenant_id: str, task_id: str, work: dict[str, Any]
+    ) -> None:
+        """Close the original task and the work taken over after a Fence.
+
+        Both terminal records commit in one transaction and only then does
+        _handle ACK the message. Failures propagate so the message stays
+        unacked for a redelivery (which sees DONE or takes over again).
+        """
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                if task_id:
+                    await tenant_lifecycle_repo.close_operation_for_tenant_closing_in_tx(
+                        conn, tenant_id=tenant_id, operation_id=task_id
+                    )
+                finished = await tenant_lifecycle_repo.finish_tenant_work_in_tx(
+                    conn,
+                    work_id=str(work["work_id"]),
+                    owner_id=str(work.get("owner_id") or ""),
+                    epoch=int(work.get("epoch") or 0),
+                    result={"status": "failed", "reason_code": "TENANT_CLOSING"},
+                )
+                if finished is None:
+                    raise RuntimeError(
+                        "closing takeover lost ownership of tenant work"
+                    )
 
     async def _complete(
         self,
