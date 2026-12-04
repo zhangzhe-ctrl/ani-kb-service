@@ -20,6 +20,7 @@ import sys
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -91,6 +92,7 @@ class _StateConn:
         self.fence: dict | None = None
         self.works: dict[str, dict] = {}
         self.operations: dict[str, dict] = {}
+        self.knowledge_bases: dict[str, dict] = {}
         self.commands: dict[str, dict] = {}
         self.uploads: list[dict] = []
         self.outbox_pending = 0
@@ -142,11 +144,17 @@ class _StateConn:
             operation = self.operations.get(str(args[0]))
             if operation is None or operation["status"] in ("completed", "failed"):
                 return "UPDATE 0"
-            operation["status"] = "failed"
-            operation["result"] = {
-                "reason_code": "TENANT_CLOSING",
-                "error": "TENANT_CLOSING",
-            }
+            if "SET status = 'running'" in s:
+                operation["status"] = "running"
+            elif "SET status = $2" in s:
+                operation["status"] = args[1]
+                operation["result"] = json.loads(args[2]) if args[2] else None
+            else:
+                operation["status"] = "failed"
+                operation["result"] = {
+                    "reason_code": "TENANT_CLOSING",
+                    "error": "TENANT_CLOSING",
+                }
             return "UPDATE 1"
         return "UPDATE 0"
 
@@ -154,6 +162,8 @@ class _StateConn:
         s = self._sql(sql)
         if "FROM kb_tenant_fences" in s:
             return dict(self.fence) if self.fence else None
+        if "FROM knowledge_bases" in s:
+            return self.knowledge_bases.get(str(args[0]))
         if "INSERT INTO kb_tenant_work" in s:
             tenant_id, kind, original_id, owner_id, epoch, _lease = args
             if self._find_work(tenant_id, kind, original_id) is not None:
@@ -320,7 +330,7 @@ def _conn_with_drain_command() -> _StateConn:
     return conn
 
 
-async def _fence(conn: _StateConn) -> None:
+async def _fence(conn: _StateConn, *, expected_moved: int = 1) -> None:
     conn.fence["state"] = "CLOSING"
     conn.fence["close_operation_id"] = uuid.UUID(CLOSE_OPERATION_ID)
     conn.fence["disposition"] = "PURGE"
@@ -328,7 +338,7 @@ async def _fence(conn: _StateConn) -> None:
     moved = await repo.request_tenant_work_close_in_tx(
         conn, command_id=COMMAND_ID
     )
-    assert moved == 1
+    assert moved == expected_moved
 
 
 async def _assert_drain_succeeds(conn: _StateConn) -> None:
@@ -547,4 +557,59 @@ async def test_rebuild_redelivery_after_fence_closes_task_and_work():
     )
     assert stale is None
 
+    await _assert_drain_succeeds(conn)
+
+
+@pytest.mark.asyncio
+async def test_rebuild_resolver_failure_finishes_work_before_ack():
+    conn = _conn_with_drain_command()
+    conn.operations[TASK_ID] = {"status": "pending", "result": None}
+    service_id = "aaaaaaaa-0000-0000-0000-00000000e3d0"
+    conn.knowledge_bases[KB_ID] = {
+        "vector_store_id": "collection",
+        "default_embedding_service_id": service_id,
+        "default_chat_service_id": service_id,
+    }
+
+    def work_states():
+        return [
+            (work["kind"], work["original_id"], work["state"])
+            for work in conn.works.values()
+        ]
+
+    resolving = []
+
+    async def fail_resolution(*, tenant_id, inference_service_id):
+        resolving.append((tenant_id, inference_service_id, work_states()))
+        raise RuntimeError("no published inference service")
+
+    ack_states = []
+
+    class _RebuildMsg(_Msg):
+        async def ack(self):
+            ack_states.append((conn.operations[TASK_ID]["status"], work_states()))
+            await super().ack()
+
+    orchestrator = _FakeOrchestrator()
+    consumer = RebuildConsumer(
+        nats_client=None,
+        db_pool=_Pool(conn),
+        orchestrator=orchestrator,
+        subject="ani.tasks.kb.rebuild.v1",
+        inference_service_client=SimpleNamespace(resolve_endpoint=fail_resolution),
+    )
+    consumer._semaphore = asyncio.Semaphore(1)
+    msg = _RebuildMsg({"tenant_id": TENANT_ID, "kb_id": KB_ID, "task_id": TASK_ID})
+
+    await consumer._handle(msg)
+
+    assert resolving == [(TENANT_ID, service_id, [("REBUILD", TASK_ID, "RUNNING")])]
+    assert conn.operations[TASK_ID]["result"]["error"].endswith(
+        "no published inference service"
+    )
+    assert ack_states == [("failed", [("REBUILD", TASK_ID, "DONE")])]
+    assert msg.events == ["ack"]
+    assert orchestrator.calls == []
+
+    await _fence(conn, expected_moved=0)
     await _assert_drain_succeeds(conn)

@@ -632,6 +632,7 @@ class RebuildConsumer:
                     await self._complete(
                         tenant_id, task_id, status="failed",
                         result={"error": str(exc)}, failed_doc_ids=[],
+                        work=work,
                     )
                 return
             embed_runtime_endpoint = resolved_embed.base_url if resolved_embed else ""
