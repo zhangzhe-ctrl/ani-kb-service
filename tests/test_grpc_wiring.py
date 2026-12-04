@@ -125,6 +125,19 @@ class _FakeVectorStore:
         self.calls.append(("delete", kwargs))
 
 
+class _FakeRagEngineGrpc:
+    """rag-engine gRPC fake: the CreateKB dimension probe needs a
+    deterministic embedding dimension (probe failure = create failure)."""
+
+    def __init__(self, dimension=1024):
+        self._dimension = dimension
+        self.embed_calls: list[dict] = []
+
+    async def embed(self, **kwargs):
+        self.embed_calls.append(kwargs)
+        return ([[0.0] * self._dimension], self._dimension)
+
+
 # ── gRPC server fixtures ──────────────────────────────────────────────────────
 
 
@@ -404,6 +417,7 @@ def test_create_kb_poison_key_self_heals():
     servicer = KBServiceServicer(
         pool=_SingleConnPool(),
         vector_store=_FakeVectorStore(),
+        rag_engine_grpc_client_factory=lambda: _FakeRagEngineGrpc(),
     )
     req = kb_pb.CreateKBRequest(
         tenant_id=TENANT_ID, name="kb-poison", embedding_model="bge-m3"
@@ -513,7 +527,8 @@ def test_create_kb_replay_of_deleted_kb_recreates():
 
     vs = _FakeVectorStore()
     servicer = KBServiceServicer(
-        pool=_SharedPool(), vector_store=vs
+        pool=_SharedPool(), vector_store=vs,
+        rag_engine_grpc_client_factory=lambda: _FakeRagEngineGrpc(),
     )
     req = kb_pb.CreateKBRequest(
         tenant_id=TENANT_ID, name="kb-replay", embedding_model="bge-m3"

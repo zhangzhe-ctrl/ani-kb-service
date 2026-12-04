@@ -64,6 +64,9 @@ DOC3 = "55555555-5555-5555-5555-555555555555"
 # #058 D1: kb-owned object key of the original document ({kb_id}/{doc_id}).
 STORAGE_PATH = f"{KB_ID}/{DOC1}"
 VECTOR_STORE_ID = "vs_kb_2222222222222222222222222"
+# inference service version UUIDs (migration 015)
+EMBED_SVC_ID = "aaaaaaaa-0000-0000-0000-00000000e3d0"
+CHAT_SVC_ID = "aaaaaaaa-0000-0000-0000-00000000c4a7"
 SUBJECT = "ani.tasks.kb.rebuild.v1"
 
 
@@ -215,6 +218,11 @@ class _RebuildMockConn:
             return [{"id": uuid.UUID(d)} for d in self._doc_ids]
         return []
 
+    async def fetchval(self, sql, *args):
+        # kb_inference_service_mapping lookup; the KB rows below carry the new
+        # service-id columns directly, so no legacy mapping is required.
+        return None
+
     async def execute(self, sql, *args):
         self.executes.append((sql, args))
         if sql.startswith("SET LOCAL"):
@@ -259,6 +267,8 @@ def _kb_row(**over):
         "tenant_id": TENANT_ID,
         "vector_store_id": VECTOR_STORE_ID,
         "embedding_model": "bge-m3",
+        "default_embedding_service_id": EMBED_SVC_ID,
+        "default_chat_service_id": CHAT_SVC_ID,
         "chunk_size": 512,
     }
     row.update(over)
@@ -969,29 +979,33 @@ async def test_process_message_failed_docs_are_eligible():
 class _FakeInferenceClient:
     """Fake ResolveInternalEndpoint client for the resolver tests.
 
-    ``fail_for`` maps a model name → exception raised on resolve; every
-    other model resolves to a canned endpoint whose ``served_model_name``
-    is canonicalized (``<model>:canonical``) so tests can tell the
-    resolver's canonical name apart from the KB config name.
+    ``fail_for`` maps an inference service UUID → exception raised on
+    resolve; every other service resolves to a canned endpoint whose
+    ``served_model_name`` is derived from the UUID (``<served>:canonical``)
+    so tests can tell the resolver's canonical name apart from the KB config
+    name.
     """
+
+    SERVED = {EMBED_SVC_ID: "bge-m3", CHAT_SVC_ID: "qwen2.5-7b"}
 
     def __init__(self, *, fail_for=None, base_url="http://inference.test:8000"):
         self.fail_for = fail_for or {}
         self.base_url = base_url
         self.calls: list[tuple[str, str]] = []
 
-    async def resolve_endpoint(self, *, tenant_id, served_model_name):
-        self.calls.append((tenant_id, served_model_name))
-        exc = self.fail_for.get(served_model_name)
+    async def resolve_endpoint(self, *, inference_service_id, tenant_id):
+        self.calls.append((tenant_id, inference_service_id))
+        exc = self.fail_for.get(inference_service_id)
         if exc is not None:
             raise exc
         from types import SimpleNamespace
 
+        served = self.SERVED.get(inference_service_id, inference_service_id)
         return SimpleNamespace(
             base_url=self.base_url,
-            served_model_name=f"{served_model_name}:canonical",
-            task="embed",
-            status="running",
+            served_model_name=f"{served}:canonical",
+            inference_service_id=inference_service_id,
+            model_version_id=f"mv-{inference_service_id}",
         )
 
 
@@ -1017,9 +1031,11 @@ class _RecordingEmbedder:
         return [[0.0] * self.dim for _ in texts], self.dim
 
 
-def _embed_resolution_error(model="bge-m3", cause="no published inference service"):
+def _embed_resolution_error(
+    service_id=EMBED_SVC_ID, cause="no published inference service",
+):
     return (
-        f"cannot resolve inference runtime endpoint for model {model!r} "
+        f"cannot resolve service {service_id!r} "
         f"(tenant {TENANT_ID}): {cause}"
     )
 
@@ -1043,7 +1059,7 @@ async def test_resolver_failure_fails_operation_without_parsing():
     )
     orchestrator = _FakeOrchestrator()
     client = _FakeInferenceClient(
-        fail_for={"bge-m3": RuntimeError("no published inference service")}
+        fail_for={EMBED_SVC_ID: RuntimeError("no published inference service")}
     )
     consumer = _make_consumer(pool, orchestrator, inference_service_client=client)
     task_id = str(uuid.uuid4())
@@ -1051,7 +1067,7 @@ async def test_resolver_failure_fails_operation_without_parsing():
     await consumer.process_message(_payload(task_id=task_id))
 
     assert orchestrator.calls == []
-    assert client.calls == [(TENANT_ID, "bge-m3")]
+    assert client.calls == [(TENANT_ID, EMBED_SVC_ID)]
     executes = _all_executes(pool)
     # No document reset either — the run stopped at the resolver.
     assert not any(
@@ -1087,7 +1103,7 @@ async def test_resolver_failure_without_task_id_skips_parsing():
     consumer = _make_consumer(
         pool, orchestrator,
         inference_service_client=_FakeInferenceClient(
-            fail_for={"bge-m3": RuntimeError("no published inference service")}
+            fail_for={EMBED_SVC_ID: RuntimeError("no published inference service")}
         ),
     )
 
@@ -1116,7 +1132,7 @@ async def test_resolver_failure_does_not_recreate_collection():
         vector_store=vector_store,
         embedder=embedder,
         inference_service_client=_FakeInferenceClient(
-            fail_for={"bge-m3": RuntimeError("no published inference service")}
+            fail_for={EMBED_SVC_ID: RuntimeError("no published inference service")}
         ),
     )
 
@@ -1173,7 +1189,7 @@ async def test_resolver_success_passes_endpoints_and_canonical_models():
 
     await consumer.process_message(_payload())
 
-    assert client.calls == [(TENANT_ID, "bge-m3"), (TENANT_ID, "qwen2.5-7b")]
+    assert client.calls == [(TENANT_ID, EMBED_SVC_ID), (TENANT_ID, CHAT_SVC_ID)]
     call = orchestrator.calls[0]
     assert call["embed_runtime_endpoint"] == "http://inference.test:8000"
     assert call["generate_runtime_endpoint"] == "http://inference.test:8000"
@@ -1196,7 +1212,7 @@ async def test_chat_resolver_failure_only_skips_summaries():
     consumer = _make_consumer(
         pool, orchestrator,
         inference_service_client=_FakeInferenceClient(
-            fail_for={"qwen2.5-7b": RuntimeError("not running")}
+            fail_for={CHAT_SVC_ID: RuntimeError("not running")}
         ),
     )
 

@@ -72,30 +72,41 @@ from pathlib import Path
 from typing import Any
 
 # ── paths ────────────────────────────────────────────────────────────────────
-REPO = Path(__file__).resolve().parents[4]  # repo/
+REPO = Path(os.environ.get("E2E_REPO", "")) if os.environ.get("E2E_REPO") \
+    else Path(__file__).resolve().parents[4]  # repo/
 KB_ROOT = Path(__file__).resolve().parents[2]  # ani-kb-service 仓库根
-KB_SVC = REPO / "services" / "kb-service"
+KB_SVC = Path(os.environ["E2E_KB_SVC"]) if os.environ.get("E2E_KB_SVC") \
+    else REPO / "services" / "kb-service"
 # RAG-SPLIT-P2A（#005）：rag-engine 已迁入本仓 `rag-engine/`，仓根相对。
 RAG_ENGINE = KB_ROOT / "rag-engine"
-GATEWAY_EXE = REPO / "bin" / "ani-gateway.exe"
+GATEWAY_EXE = Path(os.environ["E2E_GATEWAY_EXE"]) if os.environ.get("E2E_GATEWAY_EXE") \
+    else REPO / "bin" / "ani-gateway.exe"
+GATEWAY_DIR = Path(os.environ["E2E_GATEWAY_DIR"]) if os.environ.get("E2E_GATEWAY_DIR") \
+    else REPO / "services" / "ani-gateway"
 E2E_LOG = KB_SVC / "tests" / "e2e" / "e2e_kb_rebuild_result.log"
 
 # make app.repositories (production helpers) importable
 sys.path.insert(0, str(KB_SVC))
 
-# ── server component endpoints (NodePorts on 10.10.1.66) ─────────────────────
-SRV = "10.10.1.66"
-PG_URL = f"postgres://ani_app_user:ani_dev_password@{SRV}:30945/ani?sslmode=disable"
-MILVUS_ADDR = f"{SRV}:31930"
-MINIO_ENDPOINT = f"{SRV}:30900"
-MINIO_AK = "ani-s05-minio"
-MINIO_SK = "F36UCbnRR-bY9Upv8uuammuBwkHFlTYABiXCbtMCmlc"
-NATS_URL = f"nats://{SRV}:31062"
-REDIS_URL = f"redis://:ani_dev_password@{SRV}:30453/0"
+# ── server component endpoints (NodePorts, env-overridable) ──────────────────
+SRV = os.environ.get("E2E_SRV", "10.10.1.66")
+PG_URL = os.environ.get(
+    "E2E_PG_URL",
+    f"postgres://ani_app_user:ani_dev_password@{SRV}:30945/ani?sslmode=disable")
+# gateway/Gov tables may live in a separate database (E2E_PG_URL_GW)
+PG_URL_GW = os.environ.get("E2E_PG_URL_GW", PG_URL)
+MILVUS_ADDR = os.environ.get("E2E_MILVUS", f"{SRV}:31930")
+MINIO_ENDPOINT = os.environ.get("E2E_MINIO", f"{SRV}:30900")
+MINIO_AK = os.environ.get("E2E_MINIO_AK", "ani-s05-minio")
+MINIO_SK = os.environ.get("E2E_MINIO_SK", "F36UCbnRR-bY9Upv8uuammuBwkHFlTYABiXCbtMCmlc")
+NATS_URL = os.environ.get("E2E_NATS", f"nats://{SRV}:31062")
+REDIS_URL = os.environ.get("E2E_REDIS", f"redis://:ani_dev_password@{SRV}:30453/0")
+# object store TLS (RustFS serves https on the NodePort — set true + SSL_CERT_FILE)
+OBJ_SECURE = os.environ.get("E2E_OBJ_SECURE", "false")
 
-VLLM_MODEL = "Qwen3-235B-A22B"
-VLLM_API_BASE = "http://10.10.20.181:3011/v1"
-VLLM_API_KEY = "sk-YOp8k71BXjxBTeZniPPvQlbGgciH0CB9WOWXkmuCzjfIZ5L8"
+VLLM_MODEL = os.environ.get("E2E_VLLM_MODEL", "Qwen3-235B-A22B")
+VLLM_API_BASE = os.environ.get("E2E_VLLM_BASE", "http://10.10.20.181:3011/v1")
+VLLM_API_KEY = os.environ.get("E2E_VLLM_KEY", "sk-YOp8k71BXjxBTeZniPPvQlbGgciH0CB9WOWXkmuCzjfIZ5R8")
 
 # Mode A embedding (rag-engine real re-parse through SiliconFlow)
 EMBEDDING_MODEL = "BAAI/bge-m3"
@@ -242,14 +253,14 @@ def _gateway_env():
     env.update({
         "ANI_AUTH_MODE": "dev",
         "GATEWAY_LISTEN_ADDR": ":8080",
-        "DATABASE_URL": PG_URL,
+        "DATABASE_URL": PG_URL_GW,
         "REDIS_URL": REDIS_URL,
         "OBJECT_STORE_PROVIDER": "minio",
         "OBJECT_STORE_ENDPOINT": MINIO_ENDPOINT,
         "OBJECT_STORE_PUBLIC_ENDPOINT": MINIO_ENDPOINT,
         "OBJECT_STORE_ACCESS_KEY_ID": MINIO_AK,
         "OBJECT_STORE_SECRET_ACCESS_KEY": MINIO_SK,
-        "OBJECT_STORE_SECURE": "false",
+        "OBJECT_STORE_SECURE": OBJ_SECURE,
         "OBJECT_STORE_BUCKET_PREFIX": "ani-s13-",
         "OBJECT_STORE_REGION": "us-east-1",
         "VECTOR_STORE_PROVIDER": "milvus",
@@ -313,7 +324,7 @@ def _rag_engine_env():
         "MINIO_ENDPOINT": MINIO_ENDPOINT,
         "MINIO_ACCESS_KEY": MINIO_AK,
         "MINIO_SECRET_KEY": MINIO_SK,
-        "MINIO_SECURE": "false",
+        "MINIO_SECURE": OBJ_SECURE,
         "MINIO_BUCKET": "ani-kb-docs",
         "VLLM_MODEL": VLLM_MODEL,
         "VLLM_API_BASE": VLLM_API_BASE,
@@ -328,7 +339,7 @@ def _rag_engine_env():
 
 def start_gateway():
     _start([str(GATEWAY_EXE)], _gateway_env(),
-           REPO / "services" / "ani-gateway", "gateway")
+           GATEWAY_DIR, "gateway")
 
 
 def start_kb_service():

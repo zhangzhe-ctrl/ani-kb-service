@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package inference.v1;
+
+option go_package = "github.com/kubercloud/ani/pkg/generated/pb/inference/v1;inferencev1";
+
+// InferenceServiceManager is the cluster-internal control-plane API used by
+// kb-service to resolve an inference service version (UUID) to its runtime
+// address. The tenant is carried in gRPC metadata ``x-ani-tenant-id`` (from
+// the authenticated context; background jobs use the task's tenant), never
+// in the request body, so a caller cannot cross tenant boundaries by forging
+// a request field.
+service InferenceServiceManager {
+  // ResolveInternalEndpoint returns the runtime address of one inference
+  // service version owned by the calling tenant.
+  //
+  // Error semantics:
+  //   NOT_FOUND        → the tenant has no deployment of this version
+  //   UNAVAILABLE      → the deployment is not ready / address unavailable
+  //   INVALID_ARGUMENT → malformed version parameter
+  // Identity/permission/downstream errors keep their real cause.
+  rpc ResolveInternalEndpoint(ResolveInternalEndpointRequest) returns (ResolveInternalEndpointResponse);
+}
+
+message ResolveInternalEndpointRequest {
+  // Inference service version UUID (from the frontend). Never a model name.
+  //
+  // Wire tag 2 is dictated by the Inference service: it accepts the UUID on
+  // field 2 and ignores field 1 (which yields "inference_service_id is
+  // required"). Verified against the deployed control plane via mTLS; the
+  // field name is our local naming, the tag is the contract.
+  string inference_service_id = 2;
+}
+
+message ResolveInternalEndpointResponse {
+  // Runtime base URL, already includes the ``/v1`` suffix (do not re-append).
+  string base_url = 1;
+  // Actual model name the runtime serves — use as the HTTP request ``model``.
+  string served_model_name = 2;
+  // Echo of the resolved inference service version UUID.
+  string inference_service_id = 3;
+  // Concrete model version id; dimension cache key (version change → re-probe).
+  string model_version_id = 4;
+}

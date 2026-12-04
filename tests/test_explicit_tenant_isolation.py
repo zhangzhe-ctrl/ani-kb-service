@@ -155,7 +155,9 @@ async def test_update_kb_cross_tenant_returns_none():
     assert row is None  # → NOT_FOUND, tenant B's name untouched
     sql, args = conn.fetchrow_calls[0]
     assert "WHERE id = $1 AND tenant_id = $4 AND status <> 'deleted'" in sql
-    assert args == (uuid.UUID(KB_ID), "hijacked", "", uuid.UUID(TENANT_ID))
+    assert args == (
+        uuid.UUID(KB_ID), "hijacked", "", uuid.UUID(TENANT_ID), "", "",
+    )
     _assert_no_guc(conn)
 
 

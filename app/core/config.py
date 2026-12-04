@@ -94,14 +94,28 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("RUSTFS_PRESIGN_TTL_SECONDS", "MINIO_PRESIGN_TTL_SECONDS"),
     )
 
-    # inference-service gRPC (internal control API). Used to resolve a
-    # published served_model_name to its cluster runtime endpoint via
-    # ResolveInferenceServiceEndpoint; the endpoint is then passed through
-    # to rag-engine so Embed/Generate connect directly to the tenant's
-    # own inference service (no Gateway routing by API key).
+    # inference-service gRPC (internal control API). Used to resolve an
+    # inference service version UUID (``inference_service_id``) to its cluster
+    # runtime endpoint via ``inference.v1.InferenceServiceManager/
+    # ResolveInternalEndpoint``; the endpoint is then passed through to
+    # rag-engine so Embed/Generate connect directly to the tenant's own
+    # inference service (no Gateway routing by API key).
     inference_service_grpc_addr: str = (
-        "inference-service.ani-system.svc.cluster.local:9104"
+        "ani-inference-grpc.ani-system.svc.cluster.local:19090"
     )
+    # mTLS: 服务端证书的 DNS SAN（``grpc.ssl_target_name_override``）。证书
+    # 由 K8s Secret ``ani-kb-inference-tls`` 挂载到 cert_dir（ca.crt /
+    # tls.crt / tls.key）。cert_dir 为空 = dev 明文连接（部署必须配置）。
+    inference_service_tls_name: str = "ani-inference.ani.internal"
+    inference_mtls_cert_dir: str = ""
+
+    # 单租户部署的兜底推理服务版本 UUID（多租户必须由前端显式传 id，
+    # 文档已标注该限制；空 = 未配置，缺省即报错不猜版本）。
+    kb_embedding_service_id: str = ""
+    kb_chat_service_id: str = ""
+    # 启动自检所用租户（服务发布按租户隔离，自检同样不写死租户；空 =
+    # 跳过解析自检，仅记录一条 info 日志）。
+    kb_inference_selfcheck_tenant_id: str = ""
 
     # NATS (outbox dispatch) — maps to env NATS_URL.
     nats_url: str = "nats://localhost:4222"

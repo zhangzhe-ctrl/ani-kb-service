@@ -78,18 +78,27 @@ from pathlib import Path
 from typing import Any
 
 # ── paths ────────────────────────────────────────────────────────────────────
-REPO = Path(__file__).resolve().parents[4]  # repo/
-KB_SVC = REPO / "services" / "kb-service"
-GATEWAY_EXE = REPO / "bin" / "ani-gateway.exe"
+REPO = Path(os.environ.get("E2E_REPO", "")) if os.environ.get("E2E_REPO") \
+    else Path(__file__).resolve().parents[4]  # repo/
+KB_ROOT = Path(__file__).resolve().parents[2]  # ani-kb-service 仓库根
+KB_SVC = Path(os.environ["E2E_KB_SVC"]) if os.environ.get("E2E_KB_SVC") \
+    else REPO / "services" / "kb-service"
+GATEWAY_EXE = Path(os.environ["E2E_GATEWAY_EXE"]) if os.environ.get("E2E_GATEWAY_EXE") \
+    else REPO / "bin" / "ani-gateway.exe"
+GATEWAY_DIR = Path(os.environ["E2E_GATEWAY_DIR"]) if os.environ.get("E2E_GATEWAY_DIR") \
+    else REPO / "services" / "ani-gateway"
 E2E_LOG = KB_SVC / "tests" / "e2e" / "e2e_kb_update_config_result.log"
 
 sys.path.insert(0, str(KB_SVC))
 
-# ── server component endpoints (NodePorts on 10.10.1.66) ─────────────────────
-SRV = "10.10.1.66"
-PG_URL = f"postgres://ani_app_user:ani_dev_password@{SRV}:30945/ani?sslmode=disable"
-NATS_URL = f"nats://{SRV}:31062"
-REDIS_URL = f"redis://:ani_dev_password@{SRV}:30453/0"
+# ── server component endpoints (NodePorts, env-overridable) ──────────────────
+SRV = os.environ.get("E2E_SRV", "10.10.1.66")
+PG_URL = os.environ.get(
+    "E2E_PG_URL",
+    f"postgres://ani_app_user:ani_dev_password@{SRV}:30945/ani?sslmode=disable")
+PG_URL_GW = os.environ.get("E2E_PG_URL_GW", PG_URL)
+NATS_URL = os.environ.get("E2E_NATS", f"nats://{SRV}:31062")
+REDIS_URL = os.environ.get("E2E_REDIS", f"redis://:ani_dev_password@{SRV}:30453/0")
 
 # unique NATS subjects per run (server consumers listen on the defaults)
 E2E_TAG = f"kbupcfg-{int(time.time())}"
@@ -216,7 +225,7 @@ def _gateway_env():
     env.update({
         "ANI_AUTH_MODE": "dev",
         "GATEWAY_LISTEN_ADDR": ":8080",
-        "DATABASE_URL": PG_URL,
+        "DATABASE_URL": PG_URL_GW,
         "REDIS_URL": REDIS_URL,
         "OBJECT_STORE_PROVIDER": "",
         "VECTOR_STORE_PROVIDER": "",
@@ -257,7 +266,7 @@ def _kb_service_env():
 
 def start_gateway():
     _start([str(GATEWAY_EXE)], _gateway_env(),
-           REPO / "services" / "ani-gateway", "gateway")
+           GATEWAY_DIR, "gateway")
 
 
 def start_kb_service():

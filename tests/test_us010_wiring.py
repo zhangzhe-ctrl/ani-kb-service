@@ -11,12 +11,14 @@ and a mock SessionCache factory so no real DB/rag-engine/Valkey is required.
 They focus on the wiring (cache + DB writes) rather than the SQL behavior
 (covered by repository tests).
 """
+import asyncio
 import os
 import sys
 import uuid
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
+import grpc
 import pytest
 
 _SERVICE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -28,6 +30,20 @@ from app.generated.kb.v1 import kb_service_pb2 as kb_pb
 
 TENANT_ID = "11111111-1111-1111-1111-111111111111"
 KB_ID = "22222222-2222-2222-2222-222222222222"
+# Inference service version UUIDs (migration 015). The KB row carries these in
+# the new columns; the fake resolver maps each id to the served model name the
+# downstream assertions expect.
+CHAT_SVC_ID = "aaaaaaaa-0000-0000-0000-00000000c4a7"
+EMBED_SVC_ID = "aaaaaaaa-0000-0000-0000-00000000e3d0"
+REQUEST_CHAT_SVC_ID = "bbbbbbbb-0000-0000-0000-00000000c4a8"
+SERVED_MODELS = {
+    CHAT_SVC_ID: "qwen3-32b",
+    EMBED_SVC_ID: "bge-m3",
+    REQUEST_CHAT_SVC_ID: "deepseek-v3",
+}
+# Legacy model name → inference service UUID (what the backfill tool writes
+# into kb_inference_service_mapping).
+_LEGACY_SVC_IDS = {v: k for k, v in SERVED_MODELS.items()}
 
 
 # ── Query: kb_messages + Valkey session cache ──────────────────────────────────
@@ -57,7 +73,9 @@ class _QueryMockConn:
         if "FROM knowledge_bases" in sql:
             return {"top_k": 5, "score_threshold": 0.3, "retrieval_mode": "hybrid",
                     "vector_store_id": "vs-test-001", "embedding_model": "bge-m3",
-                    "default_inference_service": "qwen3-32b"}
+                    "default_inference_service": "qwen3-32b",
+                    "default_chat_service_id": CHAT_SVC_ID,
+                    "default_embedding_service_id": EMBED_SVC_ID}
         # create_session returns id; insert_message returns a row
         if "kb_audit_log" in sql:
             self.events.append(("insert_audit", args))
@@ -74,7 +92,8 @@ class _QueryMockConn:
         return []
 
     async def fetchval(self, sql, *args):
-        return 0
+        # kb_inference_service_mapping lookup → no legacy mapping configured.
+        return None
 
 
 class _QueryMockPool:
@@ -142,21 +161,26 @@ class _MockSessionCache:
 
 
 class _FakeInferenceServiceClient:
-    """Fake ResolveInternalEndpoint client: every model resolves to a canned
-    running endpoint so the strict Q&A path (which now aborts on missing /
-    unresolvable models) succeeds for tests that exercise downstream wiring."""
+    """Fake ResolveInternalEndpoint client: every service UUID resolves to a
+    canned running endpoint so the strict Q&A path (which now aborts on a
+    missing / unresolvable service) succeeds for tests that exercise
+    downstream wiring."""
 
     def __init__(self, base_url="http://svc.ani-tenant.svc.cluster.local:8000"):
         self._base_url = base_url
+        self.calls: list[str] = []
 
-    async def resolve_endpoint(self, *, tenant_id, served_model_name):
+    async def resolve_endpoint(self, *, inference_service_id, tenant_id):
         from app.inference_service.client import ResolvedEndpoint
 
+        self.calls.append(inference_service_id)
         return ResolvedEndpoint(
             base_url=self._base_url,
-            served_model_name=served_model_name,
-            task="generate",
-            status="running",
+            served_model_name=SERVED_MODELS.get(
+                inference_service_id, inference_service_id
+            ),
+            inference_service_id=inference_service_id,
+            model_version_id=f"mv-{inference_service_id}",
         )
 
 
@@ -610,10 +634,16 @@ class _RecordingRagGrpcClient:
 
 
 class _KBDefaultConn:
-    """Conn whose get_kb row carries a default_inference_service value."""
+    """Conn whose get_kb row carries a default_inference_service value.
 
-    def __init__(self, default_inference_service=None):
+    The legacy model name is not an inference-service UUID, so the servicer
+    resolves it through ``kb_inference_service_mapping`` — ``fetchval`` here
+    returns the deterministic UUID for a known legacy name (see
+    ``_legacy_svc_id``)."""
+
+    def __init__(self, default_inference_service=None, embedding_model="bge-m3"):
         self._default = default_inference_service
+        self._embedding_model = embedding_model
 
     def transaction(self):
         @asynccontextmanager
@@ -627,7 +657,9 @@ class _KBDefaultConn:
     async def fetchrow(self, sql, *args):
         if "FROM knowledge_bases" in sql:
             row = {"top_k": 5, "score_threshold": 0.3, "retrieval_mode": "hybrid",
-                   "vector_store_id": "vs-test-001", "embedding_model": "bge-m3"}
+                   "vector_store_id": "vs-test-001"}
+            if self._embedding_model is not None:
+                row["embedding_model"] = self._embedding_model
             if self._default is not None:
                 row["default_inference_service"] = self._default
             return row
@@ -641,16 +673,20 @@ class _KBDefaultConn:
         return []
 
     async def fetchval(self, sql, *args):
-        return 0
+        # kb_inference_service_mapping lookup: served_model_name is the last
+        # bound arg. Known legacy names map to their deterministic UUID.
+        model = str(args[-1]) if args else ""
+        return _LEGACY_SVC_IDS.get(model)
 
 
 class _KBDefaultPool:
-    def __init__(self, default_inference_service=None):
+    def __init__(self, default_inference_service=None, embedding_model="bge-m3"):
         self._default = default_inference_service
+        self._embedding_model = embedding_model
 
     @asynccontextmanager
     async def acquire(self):
-        yield _KBDefaultConn(self._default)
+        yield _KBDefaultConn(self._default, self._embedding_model)
 
 
 def _make_fallback_servicer(default_inference_service=None, *, inference_client=None):
@@ -702,7 +738,7 @@ def test_query_request_level_inference_service_overrides_kb_default():
 
 
 def test_query_aborts_when_kb_row_unset_and_request_empty():
-    """M3: 请求与 KB 行都未设置 → 报错（回落链第三级不再是静默默认模型，
+    """M3: 请求与 KB 行都未设置 → 报错（回落链末端不再是静默默认模型，
     而是 INVALID_ARGUMENT）；生成请求不应发出。"""
     servicer, rag = _make_fallback_servicer(default_inference_service=None)
     ctx = _make_context()
@@ -711,7 +747,7 @@ def test_query_aborts_when_kb_row_unset_and_request_empty():
         idempotency_key=str(uuid.uuid4()),
     )
     import asyncio
-    with pytest.raises(RuntimeError, match="no chat model configured"):
+    with pytest.raises(RuntimeError, match="no chat inference service id configured"):
         asyncio.new_event_loop().run_until_complete(servicer._query(req, ctx))
 
     assert len(rag.generate_kwargs) == 0
@@ -767,7 +803,247 @@ def test_retrieve_stream_request_level_overrides_kb_default():
     )
 
 
+def test_query_and_retrieve_never_feed_legacy_chat_name_to_embedding_leg():
+    """旧 inference_service_name 只覆盖聊天模型，绝不进入 embedding 解析链：
+    它若经映射表命中聊天服务，embedding leg 会对聊天模型发 Embed 请求，
+    原本可用的旧请求直接失败。钉死 Query/Retrieve 的调用点契约。"""
+    import asyncio
+
+    recorded: list[tuple[str, list[str]]] = []
+    servicers = []
+    for _path in ("query", "retrieve"):
+        servicer, _rag = _make_fallback_servicer(default_inference_service="qwen3-32b")
+        original = servicer._select_inference_service_id
+
+        async def _spy(*, tenant_id, role, explicit_id, legacy_names, kb_row,
+                       _original=original):
+            recorded.append((role, list(legacy_names)))
+            return await _original(
+                tenant_id=tenant_id, role=role, explicit_id=explicit_id,
+                legacy_names=legacy_names, kb_row=kb_row,
+            )
+
+        servicer._select_inference_service_id = _spy
+        servicers.append(servicer)
+
+    ctx = _make_context()
+    asyncio.new_event_loop().run_until_complete(
+        servicers[0]._query(
+            kb_pb.QueryRequest(
+                tenant_id=TENANT_ID, kb_id=KB_ID, question="hi",
+                idempotency_key=str(uuid.uuid4()),
+                inference_service_name="deepseek-v3",
+            ),
+            ctx,
+        )
+    )
+
+    async def _drain():
+        async for _ev in servicers[1]._retrieve_stream(
+            kb_pb.RetrieveRequest(
+                tenant_id=TENANT_ID, kb_id=KB_ID, question="hi",
+                idempotency_key=str(uuid.uuid4()),
+                inference_service_name="deepseek-v3",
+            ),
+            ctx,
+        ):
+            pass
+
+    asyncio.new_event_loop().run_until_complete(_drain())
+
+    chat_calls = [ln for r, ln in recorded if r == "chat"]
+    embedding_calls = [ln for r, ln in recorded if r == "embedding"]
+    assert chat_calls == [["deepseek-v3"], ["deepseek-v3"]]
+    assert embedding_calls == [[], []]
+
+
 # ── helpers ───────────────────────────────────────────────────────────────────
+
+
+class _RecordingKBConn(_KBDefaultConn):
+    """_KBDefaultConn that also records every INSERT so tests can assert the
+    rejected-query path left no message behind."""
+
+    def __init__(self, default_inference_service=None, embedding_model="bge-m3"):
+        super().__init__(default_inference_service, embedding_model)
+        self.inserts: list[str] = []
+
+    async def fetchrow(self, sql, *args):
+        if "INSERT INTO" in sql.upper():
+            self.inserts.append(sql)
+        return await super().fetchrow(sql, *args)
+
+
+class _RecordingKBPool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self.conn
+
+
+def _make_pinned_servicer(conn):
+    rag = _RecordingRagGrpcClient()
+    servicer = KBServiceServicer(
+        pool=_RecordingKBPool(conn),
+        retrieve_service_factory=lambda tenant_id: _MockRetrieveService(),
+        rag_engine_grpc_client_factory=lambda: rag,
+        session_cache_factory=lambda: _MockSessionCache(),
+        inference_service_client_factory=lambda: _FakeInferenceServiceClient(),
+    )
+    return servicer, rag
+
+
+def test_query_embedding_id_matching_kb_config_is_accepted():
+    """请求显式传的 embedding UUID 与 KB 生效值一致 → 正常问答。
+
+    KB 行只有旧列 embedding_model="bge-m3"（新列未落），生效值经映射表
+    解析为 EMBED_SVC_ID；请求传入同一 UUID 视为一致。"""
+    conn = _RecordingKBConn(default_inference_service="qwen3-32b")
+    servicer, rag = _make_pinned_servicer(conn)
+    ctx = _make_context()
+
+    asyncio.new_event_loop().run_until_complete(
+        servicer._query(
+            kb_pb.QueryRequest(
+                tenant_id=TENANT_ID, kb_id=KB_ID, question="hi",
+                idempotency_key=str(uuid.uuid4()),
+                embedding_service_id=EMBED_SVC_ID,
+            ),
+            ctx,
+        )
+    )
+
+    assert ctx.aborted is None
+    assert len(rag.generate_kwargs) == 1
+
+
+def test_query_embedding_id_differing_from_kb_config_is_rejected():
+    """请求传了与索引不一致的 embedding UUID → FAILED_PRECONDITION，且
+    必须在写入对话记录之前失败（不能留下用户消息）。"""
+    conn = _RecordingKBConn(default_inference_service="qwen3-32b")
+    servicer, rag = _make_pinned_servicer(conn)
+    ctx = _make_context()
+    other_embed = "cccccccc-0000-0000-0000-00000000e9f9"
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        asyncio.new_event_loop().run_until_complete(
+            servicer._query(
+                kb_pb.QueryRequest(
+                    tenant_id=TENANT_ID, kb_id=KB_ID, question="hi",
+                    idempotency_key=str(uuid.uuid4()),
+                    embedding_service_id=other_embed,
+                ),
+                ctx,
+            )
+        )
+
+    assert ctx.aborted[0] == grpc.StatusCode.FAILED_PRECONDITION
+    assert "embedding_service_id does not match" in ctx.aborted[1]
+    # 没有落库、没有调用生成
+    assert conn.inserts == []
+    assert rag.generate_kwargs == []
+
+
+def test_query_embedding_id_omitted_uses_kb_config():
+    """省略 embedding UUID → 使用 KB 配置，不报错。"""
+    conn = _RecordingKBConn(default_inference_service="qwen3-32b")
+    servicer, rag = _make_pinned_servicer(conn)
+    ctx = _make_context()
+
+    asyncio.new_event_loop().run_until_complete(
+        servicer._query(
+            kb_pb.QueryRequest(
+                tenant_id=TENANT_ID, kb_id=KB_ID, question="hi",
+                idempotency_key=str(uuid.uuid4()),
+            ),
+            ctx,
+        )
+    )
+
+    assert ctx.aborted is None
+    assert len(rag.generate_kwargs) == 1
+
+
+def test_retrieve_stream_embedding_id_differing_from_kb_config_is_rejected():
+    """Retrieve 流式路径同规则：UUID 不一致 → 落库前失败。"""
+    conn = _RecordingKBConn(default_inference_service="qwen3-32b")
+    servicer, rag = _make_pinned_servicer(conn)
+    ctx = _make_context()
+    other_embed = "cccccccc-0000-0000-0000-00000000e9f9"
+
+    async def _drain():
+        async for _ev in servicer._retrieve_stream(
+            kb_pb.RetrieveRequest(
+                tenant_id=TENANT_ID, kb_id=KB_ID, question="hi",
+                idempotency_key=str(uuid.uuid4()),
+                embedding_service_id=other_embed,
+            ),
+            ctx,
+        ):
+            pass
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        asyncio.new_event_loop().run_until_complete(_drain())
+
+    assert ctx.aborted[0] == grpc.StatusCode.FAILED_PRECONDITION
+    assert conn.inserts == []
+    assert rag.generate_stream_kwargs == []
+
+
+def test_query_rejects_when_kb_has_no_embedding_service():
+    """KB 既无新列也无旧列 embedding 模型（且无 env 兜底）→ 无法证明查询与
+    索引同模型，必须拒绝而不是放行请求携带的 UUID。
+
+    解析链在找不到任何生效值时会抛出真实原因，Query 统一转成
+    INVALID_ARGUMENT；关键契约是「失败发生在写入对话记录之前」。"""
+    conn = _RecordingKBConn(
+        default_inference_service="qwen3-32b", embedding_model=None
+    )
+    servicer, rag = _make_pinned_servicer(conn)
+    ctx = _make_context()
+
+    with pytest.raises(RuntimeError, match="INVALID_ARGUMENT"):
+        asyncio.new_event_loop().run_until_complete(
+            servicer._query(
+                kb_pb.QueryRequest(
+                    tenant_id=TENANT_ID, kb_id=KB_ID, question="hi",
+                    idempotency_key=str(uuid.uuid4()),
+                    embedding_service_id=EMBED_SVC_ID,
+                ),
+                ctx,
+            )
+        )
+
+    assert ctx.aborted[0] == grpc.StatusCode.INVALID_ARGUMENT
+    assert "no embedding inference service id configured" in ctx.aborted[1]
+    assert conn.inserts == []
+    assert rag.generate_kwargs == []
+
+
+def test_query_rejects_when_kb_has_no_embedding_service_and_id_omitted():
+    """同上，但请求连 UUID 都省略：仍然拒绝（没有生效值即无索引可对照）。"""
+    conn = _RecordingKBConn(
+        default_inference_service="qwen3-32b", embedding_model=None
+    )
+    servicer, rag = _make_pinned_servicer(conn)
+    ctx = _make_context()
+
+    with pytest.raises(RuntimeError, match="INVALID_ARGUMENT"):
+        asyncio.new_event_loop().run_until_complete(
+            servicer._query(
+                kb_pb.QueryRequest(
+                    tenant_id=TENANT_ID, kb_id=KB_ID, question="hi",
+                    idempotency_key=str(uuid.uuid4()),
+                ),
+                ctx,
+            )
+        )
+
+    assert ctx.aborted[0] == grpc.StatusCode.INVALID_ARGUMENT
+    assert conn.inserts == []
+    assert rag.generate_kwargs == []
 
 
 class _FakeContext:

@@ -16,19 +16,33 @@ data:
   # 向量库 Milvus（kb 自管 collection；凭据见 Secret）
   MILVUS_ADDR: "__KB_MILVUS_ADDR__"
   MILVUS_TIMEOUT: "10.0"
-  # 对象存储 RustFS（S3 兼容）：预签名统一 ani-rustfs-svc.ani-platform:9000 前缀，
-  # 该地址需与 RustFS HTTPS 证书 SAN 匹配；自签 CA 经 ani-root-ca Secret 挂载，
+  # 对象存储 RustFS（S3 兼容）：预签名统一 ani-rustfs-svc.ani-platform.svc.cluster.local:9000
+  # 前缀，该地址需与 RustFS HTTPS 证书 SAN 匹配（47 环境证书只签 *.ani-platform.svc
+  # 与 *.ani-platform.svc.cluster.local，裸服务名不在 SAN，会导致预签名 PUT
+  # 与 HeadObject 证书主机名校验失败）；自签 CA 经 ani-root-ca Secret 挂载，
   # 并以 SSL_CERT_FILE 指向（见 Deployment env / volumeMounts）
-  RUSTFS_ENDPOINT: ani-rustfs-svc.ani-platform:9000
-  RUSTFS_PUBLIC_ENDPOINT: ani-rustfs-svc.ani-platform:9000
+  RUSTFS_ENDPOINT: ani-rustfs-svc.ani-platform.svc.cluster.local:9000
+  RUSTFS_PUBLIC_ENDPOINT: ani-rustfs-svc.ani-platform.svc.cluster.local:9000
   RUSTFS_SECURE: "true"
   RUSTFS_BUCKET: ani-kb-docs
   RUSTFS_REGION: us-east-1
   RUSTFS_PRESIGN_TTL_SECONDS: "900"
-  # inference-service 控制面（InferenceEndpointResolver API：解析
-  # served_model_name → 运行时端点）。按平台约定填写推理服务地址；
-  # 开发/联调环境可用同 API 的 stub 顶替。
-  INFERENCE_SERVICE_GRPC_ADDR: "__KB_RESOLVER_ADDR__"
+  # 推理服务控制面（inference.v1.InferenceServiceManager/ResolveInternalEndpoint）：
+  # 按 inference_service_id（版本 UUID）解析出该租户的运行地址。kb-service
+  # 五个模型调用入口（Query / Query 流式 / Retrieve / parse / rebuild）统一
+  # 走这里；解析失败即失败（不静默换模型、不回空地址）。
+  INFERENCE_SERVICE_GRPC_ADDR: "__KB_INFERENCE_GRPC_ADDR__"
+  # mTLS：服务端证书 DNS SAN（grpc.ssl_target_name_override）。证书由 Secret
+  # ani-kb-inference-tls（键 ca.crt / tls.crt / tls.key）挂载到此目录；
+  # 留空 = 明文连接，仅限开发/联调环境，生产必须配置。
+  INFERENCE_SERVICE_TLS_NAME: "__KB_INFERENCE_TLS_NAME__"
+  INFERENCE_MTLS_CERT_DIR: /etc/ani-inference-tls
+  # 单租户部署的兜底服务版本 UUID（多租户必须由请求显式传 UUID，留空）。
+  # 空 = 未配置：KB 行未设且请求未带 id 时明确报错，不猜版本。
+  KB_EMBEDDING_SERVICE_ID: "__KB_EMBEDDING_SERVICE_ID__"
+  KB_CHAT_SERVICE_ID: "__KB_CHAT_SERVICE_ID__"
+  # 启动自检租户（发布按租户隔离，不写死租户）。空 = 跳过解析自检。
+  KB_INFERENCE_SELFCHECK_TENANT_ID: "__KB_SELFCHECK_TENANT_ID__"
   # NATS outbox 投递。NATS_URL 含凭据时整体放 Secret，不放在本 ConfigMap。
   # 多套部署（各自独立数据库）共用同一 NATS 集群时必须按环境改名 durable，
   # 否则同名 durable 会把它们并成一个消费组：抢到对方消息的实例在自己库里
@@ -38,12 +52,9 @@ data:
   NATS_PARSE_DURABLE: kb-parse-consumer
   NATS_REBUILD_DURABLE: kb-rebuild-consumer
   KB_REBUILD_CONSUMER_ENABLED: "false"
-  # Embedding 默认模型名。部署不依赖该值（服务可正常启动）；CreateKB 时
-  # 优先用请求体显式指定，缺省回落本值，两者皆空返回 INVALID_ARGUMENT。
-  # 若所有 CreateKB 请求都显式携带模型，可留空。
-  # 模型名经推理服务 resolver 解析为运行时端点，统一填推理服务可解析的
-  # served_model_name（全名前缀格式如 BAAI/bge-m3 仅适用于 SiliconFlow 类
-  # 直连端点；当前部署形态不支持公网 HTTPS 推理端点，不适用）。
+  # Embedding 默认模型名（仅用于 rag-engine 侧兜底与展示）。服务不依赖该值
+  # 启动；CreateKB 的默认维度来自所选 embedding 服务实测（探测失败即失败，
+  # 不回落 KB_EMBEDDING_DIM）。
   KB_EMBEDDING_MODEL: "__KB_EMBEDDING_MODEL__"
   # 维度探测失败时的回退值（非维度真源；正常按所选模型实测自适应）
   KB_EMBEDDING_DIM: "1024"
@@ -171,6 +182,12 @@ spec:
             - name: ani-ca
               mountPath: /etc/ani-ca
               readOnly: true
+            # 推理服务 mTLS 客户端证书（INFERENCE_MTLS_CERT_DIR 指向）。
+            # 无 mTLS 的开发环境可删除本挂载与 volumes 中的对应项，并将
+            # INFERENCE_MTLS_CERT_DIR 置空（仅限开发）。
+            - name: ani-inference-tls
+              mountPath: /etc/ani-inference-tls
+              readOnly: true
       volumes:
         - name: ani-ca
           secret:
@@ -178,6 +195,16 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
+        - name: ani-inference-tls
+          secret:
+            secretName: ani-kb-inference-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -13,7 +13,7 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class CreateKBRequest(_message.Message):
-    __slots__ = ("tenant_id", "name", "description", "embedding_model", "chunk_size", "top_k", "score_threshold", "retrieval_mode", "default_inference_service")
+    __slots__ = ("tenant_id", "name", "description", "embedding_model", "chunk_size", "top_k", "score_threshold", "retrieval_mode", "default_inference_service", "default_chat_service_id", "default_embedding_service_id")
     TENANT_ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     DESCRIPTION_FIELD_NUMBER: _ClassVar[int]
@@ -23,6 +23,8 @@ class CreateKBRequest(_message.Message):
     SCORE_THRESHOLD_FIELD_NUMBER: _ClassVar[int]
     RETRIEVAL_MODE_FIELD_NUMBER: _ClassVar[int]
     DEFAULT_INFERENCE_SERVICE_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_CHAT_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_EMBEDDING_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
     tenant_id: str
     name: str
     description: str
@@ -32,7 +34,9 @@ class CreateKBRequest(_message.Message):
     score_threshold: float
     retrieval_mode: str
     default_inference_service: str
-    def __init__(self, tenant_id: _Optional[str] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., embedding_model: _Optional[str] = ..., chunk_size: _Optional[int] = ..., top_k: _Optional[int] = ..., score_threshold: _Optional[float] = ..., retrieval_mode: _Optional[str] = ..., default_inference_service: _Optional[str] = ...) -> None: ...
+    default_chat_service_id: str
+    default_embedding_service_id: str
+    def __init__(self, tenant_id: _Optional[str] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., embedding_model: _Optional[str] = ..., chunk_size: _Optional[int] = ..., top_k: _Optional[int] = ..., score_threshold: _Optional[float] = ..., retrieval_mode: _Optional[str] = ..., default_inference_service: _Optional[str] = ..., default_chat_service_id: _Optional[str] = ..., default_embedding_service_id: _Optional[str] = ...) -> None: ...
 
 class GetKBRequest(_message.Message):
     __slots__ = ("tenant_id", "kb_id")
@@ -73,18 +77,22 @@ class DeleteKBRequest(_message.Message):
     def __init__(self, tenant_id: _Optional[str] = ..., kb_id: _Optional[str] = ...) -> None: ...
 
 class UpdateKBRequest(_message.Message):
-    __slots__ = ("tenant_id", "kb_id", "idempotency_key", "name", "description")
+    __slots__ = ("tenant_id", "kb_id", "idempotency_key", "name", "description", "default_chat_service_id", "default_embedding_service_id")
     TENANT_ID_FIELD_NUMBER: _ClassVar[int]
     KB_ID_FIELD_NUMBER: _ClassVar[int]
     IDEMPOTENCY_KEY_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     DESCRIPTION_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_CHAT_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_EMBEDDING_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
     tenant_id: str
     kb_id: str
     idempotency_key: str
     name: str
     description: str
-    def __init__(self, tenant_id: _Optional[str] = ..., kb_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ..., name: _Optional[str] = ..., description: _Optional[str] = ...) -> None: ...
+    default_chat_service_id: str
+    default_embedding_service_id: str
+    def __init__(self, tenant_id: _Optional[str] = ..., kb_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., default_chat_service_id: _Optional[str] = ..., default_embedding_service_id: _Optional[str] = ...) -> None: ...
 
 class GetDocumentUploadURLRequest(_message.Message):
     __slots__ = ("tenant_id", "kb_id", "file_name", "file_type", "file_size_bytes", "checksum_sha256", "idempotency_key", "custom_metadata")
@@ -195,7 +203,7 @@ class GetObjectURLResponse(_message.Message):
     def __init__(self, url: _Optional[str] = ..., expires_seconds: _Optional[int] = ...) -> None: ...
 
 class QueryRequest(_message.Message):
-    __slots__ = ("tenant_id", "kb_id", "question", "session_id", "idempotency_key", "top_k", "score_threshold", "inference_service_name", "retrieval_mode")
+    __slots__ = ("tenant_id", "kb_id", "question", "session_id", "idempotency_key", "top_k", "score_threshold", "inference_service_name", "retrieval_mode", "chat_service_id", "embedding_service_id")
     TENANT_ID_FIELD_NUMBER: _ClassVar[int]
     KB_ID_FIELD_NUMBER: _ClassVar[int]
     QUESTION_FIELD_NUMBER: _ClassVar[int]
@@ -205,6 +213,8 @@ class QueryRequest(_message.Message):
     SCORE_THRESHOLD_FIELD_NUMBER: _ClassVar[int]
     INFERENCE_SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
     RETRIEVAL_MODE_FIELD_NUMBER: _ClassVar[int]
+    CHAT_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
+    EMBEDDING_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
     tenant_id: str
     kb_id: str
     question: str
@@ -214,7 +224,9 @@ class QueryRequest(_message.Message):
     score_threshold: float
     inference_service_name: str
     retrieval_mode: str
-    def __init__(self, tenant_id: _Optional[str] = ..., kb_id: _Optional[str] = ..., question: _Optional[str] = ..., session_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ..., top_k: _Optional[int] = ..., score_threshold: _Optional[float] = ..., inference_service_name: _Optional[str] = ..., retrieval_mode: _Optional[str] = ...) -> None: ...
+    chat_service_id: str
+    embedding_service_id: str
+    def __init__(self, tenant_id: _Optional[str] = ..., kb_id: _Optional[str] = ..., question: _Optional[str] = ..., session_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ..., top_k: _Optional[int] = ..., score_threshold: _Optional[float] = ..., inference_service_name: _Optional[str] = ..., retrieval_mode: _Optional[str] = ..., chat_service_id: _Optional[str] = ..., embedding_service_id: _Optional[str] = ...) -> None: ...
 
 class QueryResponse(_message.Message):
     __slots__ = ("answer", "sources", "session_id", "input_tokens", "output_tokens")
@@ -245,7 +257,7 @@ class SourceChunk(_message.Message):
     def __init__(self, doc_id: _Optional[str] = ..., file_name: _Optional[str] = ..., page: _Optional[int] = ..., content: _Optional[str] = ..., score: _Optional[float] = ...) -> None: ...
 
 class RetrieveRequest(_message.Message):
-    __slots__ = ("tenant_id", "kb_id", "question", "session_id", "idempotency_key", "top_k", "score_threshold", "inference_service_name", "retrieval_mode")
+    __slots__ = ("tenant_id", "kb_id", "question", "session_id", "idempotency_key", "top_k", "score_threshold", "inference_service_name", "retrieval_mode", "chat_service_id", "embedding_service_id")
     TENANT_ID_FIELD_NUMBER: _ClassVar[int]
     KB_ID_FIELD_NUMBER: _ClassVar[int]
     QUESTION_FIELD_NUMBER: _ClassVar[int]
@@ -255,6 +267,8 @@ class RetrieveRequest(_message.Message):
     SCORE_THRESHOLD_FIELD_NUMBER: _ClassVar[int]
     INFERENCE_SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
     RETRIEVAL_MODE_FIELD_NUMBER: _ClassVar[int]
+    CHAT_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
+    EMBEDDING_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
     tenant_id: str
     kb_id: str
     question: str
@@ -264,7 +278,9 @@ class RetrieveRequest(_message.Message):
     score_threshold: float
     inference_service_name: str
     retrieval_mode: str
-    def __init__(self, tenant_id: _Optional[str] = ..., kb_id: _Optional[str] = ..., question: _Optional[str] = ..., session_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ..., top_k: _Optional[int] = ..., score_threshold: _Optional[float] = ..., inference_service_name: _Optional[str] = ..., retrieval_mode: _Optional[str] = ...) -> None: ...
+    chat_service_id: str
+    embedding_service_id: str
+    def __init__(self, tenant_id: _Optional[str] = ..., kb_id: _Optional[str] = ..., question: _Optional[str] = ..., session_id: _Optional[str] = ..., idempotency_key: _Optional[str] = ..., top_k: _Optional[int] = ..., score_threshold: _Optional[float] = ..., inference_service_name: _Optional[str] = ..., retrieval_mode: _Optional[str] = ..., chat_service_id: _Optional[str] = ..., embedding_service_id: _Optional[str] = ...) -> None: ...
 
 class RetrieveEvent(_message.Message):
     __slots__ = ("token", "sources", "done", "error")
@@ -309,7 +325,7 @@ class RetrieveErrorEvent(_message.Message):
     def __init__(self, message: _Optional[str] = ..., code: _Optional[str] = ...) -> None: ...
 
 class KnowledgeBase(_message.Message):
-    __slots__ = ("tenant_id", "id", "name", "description", "embedding_model", "chunk_size", "top_k", "score_threshold", "retrieval_mode", "status", "doc_count", "created_at", "updated_at", "default_inference_service")
+    __slots__ = ("tenant_id", "id", "name", "description", "embedding_model", "chunk_size", "top_k", "score_threshold", "retrieval_mode", "status", "doc_count", "created_at", "updated_at", "default_inference_service", "default_chat_service_id", "default_embedding_service_id")
     TENANT_ID_FIELD_NUMBER: _ClassVar[int]
     ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
@@ -324,6 +340,8 @@ class KnowledgeBase(_message.Message):
     CREATED_AT_FIELD_NUMBER: _ClassVar[int]
     UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
     DEFAULT_INFERENCE_SERVICE_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_CHAT_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
+    DEFAULT_EMBEDDING_SERVICE_ID_FIELD_NUMBER: _ClassVar[int]
     tenant_id: str
     id: str
     name: str
@@ -338,7 +356,9 @@ class KnowledgeBase(_message.Message):
     created_at: _timestamp_pb2.Timestamp
     updated_at: _timestamp_pb2.Timestamp
     default_inference_service: str
-    def __init__(self, tenant_id: _Optional[str] = ..., id: _Optional[str] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., embedding_model: _Optional[str] = ..., chunk_size: _Optional[int] = ..., top_k: _Optional[int] = ..., score_threshold: _Optional[float] = ..., retrieval_mode: _Optional[str] = ..., status: _Optional[str] = ..., doc_count: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., default_inference_service: _Optional[str] = ...) -> None: ...
+    default_chat_service_id: str
+    default_embedding_service_id: str
+    def __init__(self, tenant_id: _Optional[str] = ..., id: _Optional[str] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., embedding_model: _Optional[str] = ..., chunk_size: _Optional[int] = ..., top_k: _Optional[int] = ..., score_threshold: _Optional[float] = ..., retrieval_mode: _Optional[str] = ..., status: _Optional[str] = ..., doc_count: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., default_inference_service: _Optional[str] = ..., default_chat_service_id: _Optional[str] = ..., default_embedding_service_id: _Optional[str] = ...) -> None: ...
 
 class KBDocument(_message.Message):
     __slots__ = ("tenant_id", "kb_id", "id", "file_name", "file_type", "file_size_bytes", "parse_status", "chunk_count", "error_message", "custom_metadata", "created_at", "parsed_at")

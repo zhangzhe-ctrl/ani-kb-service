@@ -85,9 +85,9 @@ python -m venv .venv
 cp .env.example .env
 #    至少填 DATABASE_URL / RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY / KB_EMBEDDING_MODEL
 
-# 3. 数据库迁移（按序 000 → 014）
+# 3. 数据库迁移（按序 000 → 015）
 psql "$DATABASE_URL" -f migrations/000_kb_dedicated_roles.sql
-#    ... 依次执行至 014_kb_sequence_grants.sql
+#    ... 依次执行至 015_kb_inference_service_id.sql
 
 # 4. 启动（uvicorn :8002 + gRPC :50053 单进程）
 python main.py
@@ -101,7 +101,9 @@ curl -s localhost:8002/readyz     # status=ok 表示 db/outbox/grpc 三项就绪
 ```
 
 配置项全量说明见 [.env.example](.env.example)；部署侧环境变量与踩坑记录见
-[docs/runbook/deployment-guide.md](docs/runbook/deployment-guide.md)。
+[docs/runbook/deployment-guide.md](docs/runbook/deployment-guide.md)。推理服务从
+「按模型名解析」迁移到「按推理服务版本 UUID 解析」的升级、旧数据回填与回滚步骤见
+[deploy/kubernetes/UPGRADE.md](deploy/kubernetes/UPGRADE.md)。
 
 ## gRPC 接口
 

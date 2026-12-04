@@ -34,7 +34,14 @@ Idempotency (SPEC §5.4 at-least-once):
 Payload shape (from kb-service outbox_events, SPEC §6.1)::
 
     {"doc_id", "kb_id", "storage_path", "tenant_id",
-     "file_name", "chunk_size", "task_id"}
+     "file_name", "chunk_size", "task_id",
+     "embedding_service_id"?, "chat_service_id"?}
+
+``embedding_service_id`` / ``chat_service_id`` are inference service version
+UUIDs (payload v3). Messages without them (v2, published before this change)
+fall back to the KB columns, then to the legacy model name via
+``kb_inference_service_mapping``; an unmappable model fails the run with an
+explicit reason (never a silent model switch).
 
 ``task_id`` (optional) references the kb_operations row created by
 CompleteDocumentUpload / ReparseDocument; when present the consumer
@@ -58,8 +65,10 @@ from typing import Any, Protocol, runtime_checkable
 import asyncpg
 
 from app.consumers import jetstream
+from app.core.config import settings
 from app.consumers.runtime_endpoint import (
     RuntimeEndpointResolutionError,
+    resolve_inference_service_id,
     resolve_runtime_endpoint,
 )
 from app.observability import metrics
@@ -176,19 +185,19 @@ class ParseConsumer:
         self._stopped = True
 
     async def _resolve_runtime_endpoint(
-        self, *, tenant_id: str, model: str
-    ) -> tuple[str, str]:
-        """Resolve (runtime endpoint, canonical served_model_name) for ``model``.
+        self, *, tenant_id: str, inference_service_id: str
+    ) -> Any | None:
+        """Resolve the runtime snapshot for one inference service version UUID.
 
-        Returns ("", "") when no client is configured or ``model`` is empty.
+        Returns ``None`` when no client is configured or the id is empty.
         Raises ``RuntimeEndpointResolutionError`` when the client is
-        configured but cannot resolve the model — callers must fail the run
+        configured but cannot resolve the id — callers must fail the run
         rather than pass an empty endpoint to rag-engine (ADR §二-R4-b).
         """
         return await resolve_runtime_endpoint(
             self._inference_service_client,
             tenant_id=tenant_id,
-            model=model,
+            inference_service_id=inference_service_id,
             component="parse_consumer",
         )
 
@@ -428,10 +437,9 @@ class ParseConsumer:
         generate_model = ""
         if kb_row:
             vector_store_id = str(kb_row.get("vector_store_id") or "")
-            # Per-KB embedding model (M2): write side uses the KB row's
-            # embedding_model so write and read always share one model.
+            # Legacy config names, only used when no resolver client is
+            # configured (local/unit setups keep the pre-existing behavior).
             embedding_model = str(kb_row.get("embedding_model") or "")
-            # Chat model used for the best-effort document summary.
             generate_model = str(kb_row.get("default_inference_service") or "")
         if not vector_store_id:
             logger.error(
@@ -440,21 +448,49 @@ class ParseConsumer:
             )
             return
 
-        # Resolve the tenant's inference-service endpoints per model: embedding
-        # uses embedding_model, summary generation uses the KB's chat model.
-        # The canonical served_model_name replaces the config name for the
-        # OpenAI request body.
-        #
-        # Embedding is on the required path: a resolver failure fails this
-        # document/task instead of calling rag-engine with an empty endpoint
-        # (ADR §二-R4-b — #004 rejects empty endpoints with INVALID_ARGUMENT).
-        # Chat is best-effort (summary only), so its failure merely skips the
-        # summary by leaving the endpoint empty.
+        # Resolve the inference service version UUIDs for the embedding (write
+        # path) and chat (document summary) legs. Priority: payload v3 field →
+        # KB column → legacy KB model name via kb_inference_service_mapping →
+        # env fallback (single-tenant only) → explicit failure. A missing
+        # mapping must fail the run, never silently switch models.
         try:
-            embed_runtime_endpoint, resolved_embed_model = (
-                await self._resolve_runtime_endpoint(
-                    tenant_id=tenant_id, model=embedding_model,
+            async with self._pool.acquire() as conn:
+                embedding_service_id = await resolve_inference_service_id(
+                    conn,
+                    tenant_id=tenant_id,
+                    explicit_id=payload.get("embedding_service_id") or "",
+                    kb_row=kb_row,
+                    role="embedding",
+                    env_fallback=settings.kb_embedding_service_id,
                 )
+                chat_service_id = await resolve_inference_service_id(
+                    conn,
+                    tenant_id=tenant_id,
+                    explicit_id=payload.get("chat_service_id") or "",
+                    kb_row=kb_row,
+                    role="chat",
+                    env_fallback=settings.kb_chat_service_id,
+                )
+        except RuntimeEndpointResolutionError as exc:
+            logger.error(
+                "parse_consumer: failing parse for doc %s: %s %s",
+                doc_id, exc, corr_ctx,
+            )
+            await self._fail_document_and_task(
+                tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id,
+                task_id=task_id, error_message=str(exc),
+            )
+            return
+
+        # Resolve the tenant's inference-service endpoints per version: the
+        # embedding leg is on the required path (a resolver failure fails this
+        # document/task instead of calling rag-engine with an empty endpoint —
+        # ADR §二-R4-b). Chat is best-effort (summary only), so its failure
+        # merely skips the summary by leaving the endpoint empty.
+        try:
+            resolved_embed = await self._resolve_runtime_endpoint(
+                tenant_id=tenant_id,
+                inference_service_id=embedding_service_id,
             )
         except RuntimeEndpointResolutionError as exc:
             logger.error(
@@ -467,18 +503,30 @@ class ParseConsumer:
             )
             return
 
+        embed_runtime_endpoint = resolved_embed.base_url if resolved_embed else ""
+        resolved_embed_model = (
+            resolved_embed.served_model_name if resolved_embed else embedding_model
+        )
+
+        generate_runtime_endpoint = ""
+        resolved_generate_model = ""
         try:
-            generate_runtime_endpoint, resolved_generate_model = (
-                await self._resolve_runtime_endpoint(
-                    tenant_id=tenant_id, model=generate_model,
-                )
+            resolved_generate = await self._resolve_runtime_endpoint(
+                tenant_id=tenant_id,
+                inference_service_id=chat_service_id,
             )
+            if resolved_generate is not None:
+                generate_runtime_endpoint = resolved_generate.base_url
+                resolved_generate_model = resolved_generate.served_model_name
         except RuntimeEndpointResolutionError as exc:
             logger.warning(
                 "parse_consumer: skipping document summary for doc %s: %s %s",
                 doc_id, exc, corr_ctx,
             )
-            generate_runtime_endpoint, resolved_generate_model = "", ""
+        if resolved_generate_model == "" and generate_runtime_endpoint == "":
+            # No resolver configured (local/unit setup): keep the legacy KB
+            # config name so the orchestrator behaves exactly as before.
+            resolved_generate_model = generate_model
 
         # Idempotency: ParseOrchestrator.process_document checks
         # parse_status == 'ready' and skips already-ingested documents.
@@ -495,8 +543,8 @@ class ParseConsumer:
                 file_type=file_type,
                 chunk_size=int(chunk_size),
                 vector_store_id=vector_store_id,
-                embedding_model=resolved_embed_model or embedding_model,
-                generate_model=resolved_generate_model or generate_model,
+                embedding_model=resolved_embed_model,
+                generate_model=resolved_generate_model,
                 embed_runtime_endpoint=embed_runtime_endpoint,
                 generate_runtime_endpoint=generate_runtime_endpoint,
                 run_id=task_id,

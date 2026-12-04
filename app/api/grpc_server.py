@@ -29,6 +29,11 @@ from app.generated.kb.v1 import kb_service_pb2 as kb_pb
 from app.generated.kb.v1 import kb_service_pb2_grpc as pb_grpc
 from app.observability import metrics
 from app.observability.correlation import corr
+from app.consumers.runtime_endpoint import RuntimeEndpointResolutionError
+from app.inference_service.client import (
+    InferenceServiceClientError,
+    validate_inference_service_id,
+)
 from app.rag_engine.client import RagEngineError
 from app.repositories import audit as audit_repo
 from app.repositories import chunk as chunk_repo
@@ -130,6 +135,30 @@ def _vector_store_name(kb_id: str) -> str:
     return f"kb_{kb_id.replace('-', '')}"
 
 
+def _require_uuids(context, *pairs) -> bool:
+    """校验若干必填 UUID 入参，非法值以 INVALID_ARGUMENT abort。
+
+    gRPC 入参是不可信输入：非 UUID 的 tenant_id/kb_id/doc_id 等若直接
+    透传到仓储层，会在 uuid.UUID() 处抛裸 ValueError 并冒泡成
+    UNKNOWN（HTTP 500）。这里在 RPC 入口统一收敛为客户端错误；
+    返回 False 时调用方应直接 return。
+    """
+    for field, value in pairs:
+        text = (value or "").strip()
+        if not text:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{field} is required")
+            return False
+        try:
+            uuid.UUID(text)
+        except ValueError:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"{field} must be a valid UUID",
+            )
+            return False
+    return True
+
+
 # Upload size ceiling for the kb-owned bucket (CompleteDocumentUpload gate).
 # SPEC §6.1 DOC_TOO_LARGE / UX「文件大小超限（上限 100MB）」— the console
 # pre-validates but a direct PUT bypasses it, so the business layer enforces
@@ -192,101 +221,298 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         # global orchestrator would cross tenant boundaries.
         self._orchestrators: dict[str, Any] = {}
 
-    async def _resolve_runtime_endpoint(
-        self, *, tenant_id: str, model: str
-    ) -> tuple[str, str]:
-        """Resolve a published model to (runtime endpoint, canonical name).
+    async def _select_inference_service_id(
+        self,
+        *,
+        tenant_id: str,
+        role: str,
+        explicit_id: str,
+        legacy_names: list[str],
+        kb_row: dict[str, Any] | None,
+        conn: asyncpg.Connection | None = None,
+    ) -> str:
+        """按优先级解析某一角色的推理服务版本 UUID（无 RPC，不 abort）。
 
-        The selected model IS the tenant boundary (``inference_services`` has a
-        per-tenant uniqueness on ``served_model_name``), so resolving
-        ``(tenant_id, served_model_name)`` via the internal
-        ``InferenceEndpointResolver/ResolveInternalEndpoint`` RPC yields
-        exactly one service. The returned ``base_url`` is passed through to
-        rag-engine (Embed/Generate) so the stateless RPCs connect directly to
-        the tenant's own service — never through the AI Gateway — and the
-        canonical ``served_model_name`` MUST be used as the ``model`` in the
-        OpenAI request body.
+        解析优先级（kb-inference-migration-plan.md §一-5）：
 
-        Degrades to ("", "") (rag-engine then uses its server-default endpoint
-        and the caller keeps the original model name) when the model is empty,
-        no client is wired, or resolution fails. This BEST-EFFORT behaviour now
-        only serves the CreateKB dimension probe (which must not block KB
-        creation). The Q&A path (Query/Retrieve) uses
-        ``_resolve_required_runtime_endpoint`` (never silently falls back), and
-        the background document consumers (parse/rebuild) fail their run on a
-        resolution failure — see ``app/consumers/runtime_endpoint.py``.
-        A failure is logged at warning level with model + tenant so it is not
-        silent. ``base_url`` is a runtime snapshot: it is re-resolved on every
-        call, never cached.
+          1. 请求显式 UUID（``chat_service_id`` / ``embedding_service_id``）；
+          2. 请求旧模型名（``inference_service_name``）经映射表转换；
+          3. KB 行新列（``default_chat_service_id`` / ``default_embedding_service_id``）；
+          4. KB 行旧列模型名（``embedding_model`` / ``default_inference_service``）
+             经映射表转换；
+          5. 部署级兜底（``KB_CHAT_SERVICE_ID`` / ``KB_EMBEDDING_SERVICE_ID``，
+             仅适用单租户部署）；
+          6. 以上皆无 → 抛 ``RuntimeEndpointResolutionError``（不猜版本、
+             不静默换模型）。
         """
-        model = (model or "").strip()
-        if not model or self._inference_service_client_factory is None:
-            return "", ""
+        value = (explicit_id or "").strip()
+        if value:
+            # 请求携带的 UUID 是不可信输入：格式不合法直接 INVALID_ARGUMENT，
+            # 不把模型名/服务名当版本 UUID，也不凭 id 猜选版本。
+            try:
+                return validate_inference_service_id(value)
+            except InferenceServiceClientError as exc:
+                raise RuntimeEndpointResolutionError(
+                    inference_service_id=value, tenant_id=tenant_id,
+                    reason=str(exc),
+                ) from exc
+
+        env_fallback = (
+            settings.kb_embedding_service_id if role == "embedding"
+            else settings.kb_chat_service_id
+        )
+        row = kb_row or {}
+        column_value = str(
+            row.get("default_embedding_service_id" if role == "embedding"
+                    else "default_chat_service_id") or ""
+        ).strip()
+        kb_legacy = str(
+            row.get("embedding_model" if role == "embedding"
+                    else "default_inference_service") or ""
+        ).strip()
+
+        # 第 2 级：请求旧模型名（仅 requests 携带的旧字段）经映射表转换。
+        request_legacy = [
+            name.strip() for name in legacy_names if (name or "").strip()
+        ]
+        if request_legacy and (conn is not None or self._pool is not None):
+            if conn is not None:
+                for name in request_legacy:
+                    mapped = await kb_repo.get_inference_service_id_by_model(
+                        conn, tenant_id=tenant_id, served_model_name=name,
+                    )
+                    if mapped:
+                        return mapped
+            else:
+                async with self._pool.acquire() as owner_conn:
+                    for name in request_legacy:
+                        mapped = await kb_repo.get_inference_service_id_by_model(
+                            owner_conn, tenant_id=tenant_id, served_model_name=name,
+                        )
+                        if mapped:
+                            return mapped
+
+        # 第 3 级：KB 行新列。
+        if column_value:
+            return column_value
+
+        # 第 4 级：KB 行旧列模型名经映射表转换。
+        if kb_legacy and (conn is not None or self._pool is not None):
+            if conn is not None:
+                mapped = await kb_repo.get_inference_service_id_by_model(
+                    conn, tenant_id=tenant_id, served_model_name=kb_legacy,
+                )
+                if mapped:
+                    return mapped
+            else:
+                async with self._pool.acquire() as owner_conn:
+                    mapped = await kb_repo.get_inference_service_id_by_model(
+                        owner_conn, tenant_id=tenant_id, served_model_name=kb_legacy,
+                    )
+                    if mapped:
+                        return mapped
+
+        # 第 5 级：部署级兜底（仅单租户部署可靠）。
+        if (env_fallback or "").strip():
+            return env_fallback.strip()
+
+        if self._inference_service_client_factory is None:
+            # Skeleton / unit wiring: no resolver means there is nothing to
+            # enforce (same rule as ``_resolve_required_runtime_endpoint``);
+            # the legacy model name keeps flowing to rag-engine untouched.
+            return ""
+
+        candidates = request_legacy or ([kb_legacy] if kb_legacy else [])
+        if candidates:
+            reason = (
+                f"no inference service id mapped for legacy {role} model "
+                f"{candidates[0]!r}; run the backfill tool or pass the "
+                f"{'embedding' if role == 'embedding' else 'chat'} service id"
+            )
+        else:
+            reason = (
+                f"no {role} inference service id configured: pass "
+                f"{'embedding_service_id' if role == 'embedding' else 'chat_service_id'} "
+                f"in the request or set the knowledge base default"
+            )
+        raise RuntimeEndpointResolutionError(
+            inference_service_id="", tenant_id=tenant_id, reason=reason,
+        )
+
+    async def _pin_embedding_service_id(
+        self,
+        *,
+        tenant_id: str,
+        context,
+        explicit_id: str,
+        kb_row: dict[str, Any] | None,
+    ) -> str:
+        """解析 Query/Retrieve 使用的 embedding 服务 UUID（必须与索引一致）。
+
+        向量索引是按 KB 当前配置的 embedding 模型建的，单次查询用另一个
+        模型去 embed 查询词，等于「新模型查旧索引」：跨维度直接失败，同维度
+        静默返回错误结果。因此这里不接受请求覆盖：
+
+          - 请求省略 ``embedding_service_id`` → 用 KB 生效值；
+          - 请求传入与 KB 生效值相同的 UUID → 视为一致；
+          - 请求传入不同的 UUID → ``FAILED_PRECONDITION``，且在写入
+            对话记录之前抛出。
+
+        KB 生效值的解析与写入侧同源（新列 → 旧列经映射表 → env 兜底），
+        不经过请求字段，避免调用方改变解析结果。KB 完全没有生效值时，
+        ``_select_inference_service_id`` 自身就抛出真实原因（不猜版本、不
+        静默放行），因此这里不再需要额外的空值分支。
+        """
+        kb_effective = await self._select_inference_service_id(
+            tenant_id=tenant_id,
+            role="embedding",
+            explicit_id="",
+            legacy_names=[],
+            kb_row=kb_row,
+        )
+        requested = (explicit_id or "").strip()
+        if not requested:
+            return kb_effective
+        # 请求 UUID 的格式校验与写入路径共用同一入口（非法 → 真实原因）。
+        try:
+            validated = validate_inference_service_id(requested)
+        except InferenceServiceClientError as exc:
+            raise RuntimeEndpointResolutionError(
+                inference_service_id=requested, tenant_id=tenant_id,
+                reason=str(exc),
+            ) from exc
+        try:
+            effective_normalized = validate_inference_service_id(kb_effective)
+        except InferenceServiceClientError:
+            effective_normalized = kb_effective
+        if validated != effective_normalized:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "embedding_service_id does not match the knowledge base's "
+                f"configured embedding service ({effective_normalized}): a query "
+                "must be embedded with the same model that built the index",
+            )
+            return kb_effective  # unreachable; for type checkers
+        return effective_normalized
+
+    async def _resolve_runtime_endpoint(
+        self, *, tenant_id: str, inference_service_id: str
+    ) -> tuple[str, str, str]:
+        """Best-effort resolve a service UUID to (endpoint, model, version id).
+
+        Returns ("", "", "") when the id is empty, no client is wired, or
+        resolution fails. This BEST-EFFORT behaviour now only serves the
+        CreateKB dimension probe. The Q&A path (Query/Retrieve) uses
+        ``_resolve_required_runtime_endpoint`` (never silently falls back),
+        and the background document consumers (parse/rebuild) fail their run
+        on a resolution failure — see ``app/consumers/runtime_endpoint.py``.
+
+        A failure is logged at warning level with service id + tenant so it is
+        not silent. ``base_url`` is a runtime snapshot: it is re-resolved on
+        every call, never cached (the model *dimension* may be cached against
+        ``model_version_id`` because it is a model property).
+        """
+        service_id = (inference_service_id or "").strip()
+        if not service_id or self._inference_service_client_factory is None:
+            return "", "", ""
         try:
             client = self._inference_service_client_factory()
             resolved = await client.resolve_endpoint(
-                tenant_id=tenant_id, served_model_name=model
+                inference_service_id=service_id, tenant_id=tenant_id
             )
-            return resolved.base_url, resolved.served_model_name or model
+            return (
+                resolved.base_url,
+                resolved.served_model_name,
+                resolved.model_version_id,
+            )
         except Exception as exc:  # noqa: BLE001 — degrade to rag-engine default
             logger.warning(
-                "kb-service: failed to resolve runtime endpoint for model %r "
-                "(tenant %s), falling back to rag-engine default: %s",
-                model, tenant_id, exc,
+                "kb-service: failed to resolve runtime endpoint for service "
+                "%r (tenant %s), falling back to rag-engine default: %s",
+                service_id, tenant_id, exc,
             )
-            return "", ""
+            return "", "", ""
+
+    async def _resolve_required_endpoint_or_raise(
+        self, *, tenant_id: str, inference_service_id: str, role: str
+    ) -> tuple[str, str, str]:
+        """Resolve a service UUID to (endpoint, model, version id) or raise.
+
+        Same contract as ``_resolve_required_runtime_endpoint`` but it never
+        calls ``context.abort``: it raises
+        :class:`RuntimeEndpointResolutionError` carrying the real reason. This
+        is required inside another ``try/except`` (the CreateKB dimension
+        probe) — sync grpc's ``context.abort`` raises a bare ``Exception()``
+        whose ``str()`` is empty and which carries no ``code``/``details``
+        attribute, so an aborted resolution cannot be re-raised accurately.
+        """
+        service_id = (inference_service_id or "").strip()
+        if self._inference_service_client_factory is None:
+            return await self._resolve_runtime_endpoint(
+                tenant_id=tenant_id, inference_service_id=service_id
+            )
+        if not service_id:
+            raise RuntimeEndpointResolutionError(
+                inference_service_id="", tenant_id=tenant_id,
+                reason=(
+                    f"no {role} inference service configured: pass the "
+                    f"{'embedding' if role == 'embedding' else 'chat'} service "
+                    f"id in the request or set the knowledge base default"
+                ),
+            )
+        try:
+            client = self._inference_service_client_factory()
+            resolved = await client.resolve_endpoint(
+                inference_service_id=service_id, tenant_id=tenant_id
+            )
+        except Exception as exc:  # noqa: BLE001 — surface, never degrade
+            logger.warning(
+                "kb-service: failed to resolve %s runtime endpoint for "
+                "service %r (tenant %s): %s",
+                role, service_id, tenant_id, exc,
+            )
+            raise RuntimeEndpointResolutionError(
+                inference_service_id=service_id, tenant_id=tenant_id, cause=exc,
+            ) from exc
+        return (
+            resolved.base_url,
+            resolved.served_model_name,
+            resolved.model_version_id,
+        )
 
     async def _resolve_required_runtime_endpoint(
-        self, *, tenant_id: str, model: str, role: str, context
-    ) -> tuple[str, str]:
-        """Resolve a Q&A model to (runtime endpoint, canonical name) or abort.
+        self, *, tenant_id: str, inference_service_id: str, role: str, context
+    ) -> tuple[str, str, str]:
+        """Resolve a service UUID to (endpoint, model, version id) or abort.
 
         Unlike the best-effort ``_resolve_runtime_endpoint``, the Q&A path
         (Query/Retrieve) must NEVER silently fall back to a server-default
-        endpoint — the selected model IS the tenant boundary, and hitting an
-        empty endpoint produces an opaque rag-engine failure. This variant
-        therefore:
+        endpoint — the selected inference service IS the tenant boundary, and
+        hitting an empty endpoint produces an opaque rag-engine failure. This
+        variant therefore:
 
-        * aborts ``INVALID_ARGUMENT`` when no model is configured (neither the
-          request nor the KB ``default_inference_service`` supplied one) —
-          三级回落链 request → KB 默认 → 报错;
-        * aborts ``FAILED_PRECONDITION`` when the model cannot be resolved to a
-          running inference service (unpublished / not found / endpoint error).
+        * aborts ``INVALID_ARGUMENT`` when no service UUID was resolved —
+          四级回落链 request 新字段 → request 旧字段映射 → KB 新列 →
+          KB 旧列映射;
+        * aborts ``FAILED_PRECONDITION`` when the UUID cannot be resolved to a
+          running inference service (not found / not ready / bad response).
 
         ``role`` ("chat" / "embedding") labels the failing leg in messages.
         When no resolver factory is wired (skeleton/test wiring) there is
         nothing to enforce, so this degrades to the best-effort behaviour.
         """
-        model = (model or "").strip()
-        if self._inference_service_client_factory is None:
-            return await self._resolve_runtime_endpoint(
-                tenant_id=tenant_id, model=model
-            )
-        if not model:
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                f"no {role} model configured: pass inference_service_name in "
-                f"the request or set the knowledge base default inference "
-                f"service",
-            )
-            return "", ""  # unreachable; for type checkers
+        service_id = (inference_service_id or "").strip()
         try:
-            client = self._inference_service_client_factory()
-            resolved = await client.resolve_endpoint(
-                tenant_id=tenant_id, served_model_name=model
+            return await self._resolve_required_endpoint_or_raise(
+                tenant_id=tenant_id,
+                inference_service_id=service_id,
+                role=role,
             )
-            return resolved.base_url, resolved.served_model_name or model
-        except Exception as exc:  # noqa: BLE001 — surface, never degrade
-            logger.warning(
-                "kb-service: failed to resolve %s runtime endpoint for model "
-                "%r (tenant %s): %s",
-                role, model, tenant_id, exc,
-            )
-            context.abort(
-                grpc.StatusCode.FAILED_PRECONDITION,
-                f"failed to resolve {role} model {model!r}: {exc}",
-            )
-            return "", ""  # unreachable; for type checkers
+        except RuntimeEndpointResolutionError as exc:
+            if not service_id:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+            return "", "", ""  # unreachable; for type checkers
 
     # ── 10 P0 RPCs ───────────────────────────────────────────────────────────
 
@@ -409,6 +635,32 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                     "or set KB_EMBEDDING_MODEL",
                 )
                 return  # unreachable; for type checkers
+
+            # 推理服务版本 UUID（chat / embedding 分开）：解析优先级
+            # request 新字段 → request 旧字段（映射表）→ env 兜底。
+            # KB 行尚不存在，故不含 KB 列这一级。失败 = 建库失败
+            # （INVALID_ARGUMENT，不猜版本、不静默换模型）。
+            try:
+                default_embedding_service_id = await self._select_inference_service_id(
+                    tenant_id=tenant_id,
+                    role="embedding",
+                    explicit_id=request.default_embedding_service_id,
+                    legacy_names=[request.embedding_model, embedding_model],
+                    kb_row=None,
+                )
+                default_chat_service_id = await self._select_inference_service_id(
+                    tenant_id=tenant_id,
+                    role="chat",
+                    explicit_id=request.default_chat_service_id,
+                    legacy_names=[request.default_inference_service],
+                    kb_row=None,
+                )
+            except RuntimeEndpointResolutionError as exc:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+                return  # unreachable; for type checkers
+            except InferenceServiceClientError as exc:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+                return  # unreachable; for type checkers
             try:
                 async with conn.transaction():
                     kb_row = await kb_repo.create_kb(
@@ -423,10 +675,10 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         # DEFAULT_SCORE_THRESHOLD 兜底），而不是硬编码 0.3。
                         score_threshold=request.score_threshold or 0.0,
                         retrieval_mode=request.retrieval_mode or "hybrid",
-                        # 建库时选定的默认推理模型；空串落库为 NULL（未设置），
-                        # 问答时由三级回落链解析（request → KB 行 → ""，
-                        # rag-engine 端由 settings.vllm_model 接管）。
+                        # deprecated 旧列（仅保留一版兼容）：空串落库为 NULL。
                         default_inference_service=request.default_inference_service or "",
+                        default_chat_service_id=default_chat_service_id,
+                        default_embedding_service_id=default_embedding_service_id,
                     )
                     # audit kb.create (plan §6.3) — same transaction as the kb
                     # INSERT, so the audit row exists iff the KB does.
@@ -458,36 +710,57 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         # collection 名沿用 vector_store_name = "kb_{kb_id}" 派生，并以同名
         # 字符串作为 vector_store_id 落库——下游 parse/rebuild/retrieve 消费者
         # 把 vector_store_id 当 collection 标识使用，语义平移、调用面零改动。
-        # 维度探测：用选定的 embedding 模型实测一条短文本，取返回的
-        # dimension 作为 collection 维度——collection 随模型自动切换，
-        # 不再固定读 env 的 EMBEDDING_DIM。探测失败（网络异常/模型名
-        # 无效等）不阻断建库：回落 env 值并记 warning。
-        probe_dim = 0
+        # 维度探测：用选定的 embedding 服务实测一条短文本，取返回的
+        # dimension 作为 collection 维度（collection 维度建库时固定）。
+        # 探测失败 = 建库失败（取消"降级 env 默认维度"路径）：维度错配会让
+        # 检索静默错配，宁可让调用方看到明确错误后重试。
         try:
             if self._rag_engine_grpc_client_factory is not None:
                 rag_engine_grpc = self._rag_engine_grpc_client_factory()
             else:
                 rag_engine_grpc = _default_rag_engine_grpc_client()
-            # Resolve the embedding service endpoint from the selected
-            # embedding model (model = tenant boundary) so the probe connects
-            # directly to the tenant's own service. The canonical
-            # served_model_name is used as the request-body model.
-            probe_endpoint, probe_model = await self._resolve_runtime_endpoint(
-                tenant_id=tenant_id, model=embedding_model
+            # Resolve the embedding service endpoint from its version UUID so
+            # the probe connects directly to the tenant's own service. The
+            # canonical served_model_name is used as the request-body model.
+            # 用「raise 而非 abort」的变体：外层统一 try 需要拿到真实原因后
+            # 再决定状态码（abort 抛出的是无属性、str() 为空的裸 Exception）。
+            probe_endpoint, probe_model, probe_version = (
+                await self._resolve_required_endpoint_or_raise(
+                    tenant_id=tenant_id,
+                    inference_service_id=default_embedding_service_id,
+                    role="embedding",
+                )
             )
             _, probe_dim = await rag_engine_grpc.embed(
-                texts=["dimension probe"], model=probe_model or embedding_model,
+                texts=["dimension probe"], model=probe_model,
                 runtime_endpoint=probe_endpoint,
             )
-        except Exception as exc:  # noqa: BLE001 — 探测仅降级，不阻断建库
-            logger.warning(
-                "embedding dimension probe failed (model=%s), "
-                "falling back to KB_EMBEDDING_DIM=%s: %s",
-                embedding_model,
-                settings.embedding_dim,
-                exc,
+            if not probe_dim or probe_dim <= 0:
+                raise RuntimeError(
+                    f"embedding service returned invalid dimension {probe_dim!r}"
+                )
+        except RuntimeEndpointResolutionError as exc:
+            # 解析不出运行时地址 = 建库失败（不猜版本、不静默换模型）。
+            async with self._pool.acquire() as conn:
+                await kb_repo.soft_delete_kb(conn, tenant_id=tenant_id, kb_id=kb_id)
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+            return  # unreachable
+        except Exception as exc:  # noqa: BLE001 — 探测失败即建库失败
+            # 建库已落库但 collection 未建：软删 KB 行，避免留下半成品
+            # （重试可用同名重建）。
+            async with self._pool.acquire() as conn:
+                await kb_repo.soft_delete_kb(conn, tenant_id=tenant_id, kb_id=kb_id)
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"embedding dimension probe failed for inference service "
+                f"{default_embedding_service_id!r}: {str(exc) or repr(exc)}",
             )
-        dimension = probe_dim or settings.embedding_dim
+            return  # unreachable
+        dimension = probe_dim
+        logger.info(
+            "CreateKB: embedding service %s version=%s dimension=%d",
+            default_embedding_service_id, probe_version, dimension,
+        )
         collection_name = _vector_store_name(kb_id)
         try:
             await self._vector_store.create_collection(
@@ -552,8 +825,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         return _run_async(self._get_kb(request, context))
 
     async def _get_kb(self, request, context) -> kb_pb.KnowledgeBase:
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -571,8 +847,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         return _run_async(self._list_kbs(request, context))
 
     async def _list_kbs(self, request, context) -> kb_pb.ListKBsResponse:
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(context, ("tenant_id", request.tenant_id)):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -585,7 +860,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             )
             return
         limit = request.page.limit or 20
-        cursor = request.page.cursor or None
+        cursor = (request.page.cursor or "").strip() or None
+        # cursor 是不透明分页令牌（此处为上一页末行的 UUID），非法格式必须
+        # 在入口收敛成 INVALID_ARGUMENT，避免仓储层 uuid.UUID() 抛裸
+        # ValueError 变成 500。
+        if cursor is not None and not _require_uuids(context, ("cursor", cursor)):
+            return
         async with self._pool.acquire() as conn:
             rows, total = await kb_repo.list_kbs(
                 conn, tenant_id=request.tenant_id, limit=limit, cursor=cursor,
@@ -615,11 +895,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT, "idempotency_key must be a uuid"
             )
             return
-        if not request.kb_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "kb_id is required")
-            return
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("kb_id", request.kb_id),
+            ("tenant_id", request.tenant_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -669,7 +949,67 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                         )
                         return  # unreachable; for type checkers
 
-                    # 3. UPDATE (empty name/description keep current values)
+                    # 2.5 embedding 服务本轮不支持切换。KB 的向量索引是按当前
+                    #     embedding 模型建的，换服务必须同时重建全库索引，而
+                    #     重建消费链路尚未交付（消费端开关默认关闭，事件无人
+                    #     消费会让 KB 永久停留在 rebuilding）。因此在 UPDATE
+                    #     之前就把「提交了不同的 embedding UUID」拒掉，配置保持
+                    #     原样；省略或重复提交当前生效 UUID 视为无变更。
+                    #
+                    #     旧列模式（新列为空）的 KB：实际生效的 embedding 模型
+                    #     是旧列经映射表换来的 UUID，请求 UUID 与之一致即视为
+                    #     无变更。聊天服务不受此限，仍可自由修改。
+                    requested_embed = (
+                        request.default_embedding_service_id or ""
+                    ).strip()
+                    # before_row is None for a missing / cross-tenant KB: skip the
+                    # guard and let the UPDATE below yield NOT_FOUND (never
+                    # AttributeError → UNKNOWN).
+                    if requested_embed and before_row is not None:
+                        try:
+                            requested_embed = validate_inference_service_id(
+                                requested_embed
+                            )
+                        except InferenceServiceClientError as exc:
+                            context.abort(
+                                grpc.StatusCode.INVALID_ARGUMENT, str(exc)
+                            )
+                            return  # unreachable; for type checkers
+                        # 生效值与读路径（Query/Retrieve）共用同一解析链，
+                        # 避免两处优先级不一致导致护栏被绕过。
+                        try:
+                            effective_embed = await self._select_inference_service_id(
+                                tenant_id=tenant_id,
+                                role="embedding",
+                                explicit_id="",
+                                legacy_names=[],
+                                kb_row=before_row,
+                                conn=conn,
+                            )
+                        except RuntimeEndpointResolutionError:
+                            # 解析不出生效模型（旧列无映射且无 env 兜底）：
+                            # 无从比对，放行写入（读路径届时会给出明确错误，
+                            # 调用方正是靠写入该 UUID 修复配置）。
+                            effective_embed = ""
+                        try:
+                            effective_embed = validate_inference_service_id(
+                                effective_embed
+                            )
+                        except InferenceServiceClientError:
+                            # 库内历史值不规范（读路径同样无法使用）：
+                            # 视为无生效值，放行本次写入作为修复。
+                            effective_embed = ""
+                        if effective_embed and requested_embed != effective_embed:
+                            context.abort(
+                                grpc.StatusCode.FAILED_PRECONDITION,
+                                "changing the embedding inference service is not "
+                                "supported yet: it requires rebuilding all vectors "
+                                "with the new model",
+                            )
+                            return  # unreachable; for type checkers
+
+                    # 3. UPDATE (empty name/description keep current values;
+                    # empty service ids likewise keep the current value)
                     try:
                         kb_row = await kb_repo.update_kb(
                             conn,
@@ -677,6 +1017,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                             kb_id=request.kb_id,
                             name=request.name,
                             description=request.description,
+                            default_chat_service_id=(
+                                request.default_chat_service_id or ""
+                            ),
+                            default_embedding_service_id=(
+                                request.default_embedding_service_id or ""
+                            ),
                         )
                     except asyncpg.UniqueViolationError:
                         # UNIQUE(tenant_id, name) hit: name collides with
@@ -772,6 +1118,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         return _run_async(self._delete_kb(request, context))
 
     async def _delete_kb(self, request, context) -> empty_pb2.Empty:
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
+            return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
             return
@@ -1454,6 +1806,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         return _run_async(self._get_document(request, context))
 
     async def _get_document(self, request, context) -> kb_pb.KBDocument:
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+            ("doc_id", request.doc_id),
+        ):
+            return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
             return
@@ -1473,11 +1832,19 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         return _run_async(self._list_documents(request, context))
 
     async def _list_documents(self, request, context) -> kb_pb.ListDocumentsResponse:
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
+            return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
             return
         limit = request.page.limit or 20
-        cursor = request.page.cursor or None
+        cursor = (request.page.cursor or "").strip() or None
+        if cursor is not None and not _require_uuids(context, ("cursor", cursor)):
+            return
         async with self._pool.acquire() as conn:
             # KB existence gate: a deleted/unknown KB must yield NOT_FOUND, not
             # an empty list (SPEC §6.1 ListDocuments 404 semantics).
@@ -1506,6 +1873,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         return _run_async(self._delete_document(request, context))
 
     async def _delete_document(self, request, context) -> empty_pb2.Empty:
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+            ("doc_id", request.doc_id),
+        ):
+            return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
             return
@@ -1678,11 +2052,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
 
         tenant_id = request.tenant_id or ""
         kb_id = request.kb_id or ""
-        if not tenant_id or not kb_id:
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "tenant_id and kb_id are required",
-            )
+        if not _require_uuids(
+            context, ("tenant_id", tenant_id), ("kb_id", kb_id)
+        ):
+            return
+        if request.session_id and not _require_uuids(
+            context, ("session_id", request.session_id)
+        ):
             return
 
         # 2. resolve / create session id (SPEC §6.1 step 2)
@@ -1714,10 +2090,44 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             "score_threshold": kb_row.get("score_threshold") or 0.0,
             "retrieval_mode": kb_row.get("retrieval_mode") or "hybrid",
             "embedding_model": kb_row.get("embedding_model") or "",
+            # deprecated 旧列（仅映射表转换用），新列优先。
             "default_inference_service": str(
                 kb_row.get("default_inference_service") or ""
             ),
+            "default_chat_service_id": str(
+                kb_row.get("default_chat_service_id") or ""
+            ),
+            "default_embedding_service_id": str(
+                kb_row.get("default_embedding_service_id") or ""
+            ),
         }
+
+        # 3. Resolve the inference service version UUIDs (chat / embedding)
+        #    BEFORE persisting anything: a rejected request must not leave a
+        #    user message behind. Chat accepts request overrides (new field →
+        #    legacy model name via mapping → KB config → env fallback);
+        #    embedding必须与建索引的模型一致，见 _pin_embedding_service_id。
+        try:
+            chat_service_id = await self._select_inference_service_id(
+                tenant_id=tenant_id,
+                role="chat",
+                explicit_id=request.chat_service_id,
+                legacy_names=[request.inference_service_name],
+                kb_row=kb_row,
+            )
+            # 旧 inference_service_name 只覆盖聊天模型，绝不参与 embedding
+            # 解析：它若经映射表命中聊天服务，embedding leg 会对聊天模型发
+            # Embed 请求，原本可用的旧请求直接失败。embedding 只认请求显式
+            # UUID（且必须与 KB 配置一致）与 KB 配置。
+            embedding_service_id = await self._pin_embedding_service_id(
+                tenant_id=tenant_id,
+                context=context,
+                explicit_id=request.embedding_service_id,
+                kb_row=kb_row,
+            )
+        except RuntimeEndpointResolutionError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            return
 
         # 3-4. persist user message + Valkey cache (best-effort).
         # create_session + insert_message(user) run in a single transaction so
@@ -1768,13 +2178,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 top_k=top_k,
                 score_threshold=score_threshold,
                 retrieval_mode=retrieval_mode,
-                inference_service_name=(
-                    request.inference_service_name
-                    or kb_cfg["default_inference_service"]
-                    or ""
-                ),
+                chat_service_id=chat_service_id,
+                embedding_service_id=embedding_service_id,
                 vector_store_id=str(kb_row.get("vector_store_id") or ""),
-                embedding_model=kb_cfg["embedding_model"],
                 cache=cache,
                 context=context,
             )
@@ -1952,11 +2358,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             return
         tenant_id = request.tenant_id or ""
         kb_id = request.kb_id or ""
-        if not tenant_id or not kb_id:
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "tenant_id and kb_id are required",
-            )
+        if not _require_uuids(
+            context, ("tenant_id", tenant_id), ("kb_id", kb_id)
+        ):
+            return
+        if request.session_id and not _require_uuids(
+            context, ("session_id", request.session_id)
+        ):
             return
 
         # 2. resolve / create session id.
@@ -1982,10 +2390,41 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             "score_threshold": kb_row.get("score_threshold") or 0.0,
             "retrieval_mode": kb_row.get("retrieval_mode") or "hybrid",
             "embedding_model": kb_row.get("embedding_model") or "",
+            # deprecated 旧列（仅映射表转换用），新列优先。
             "default_inference_service": str(
                 kb_row.get("default_inference_service") or ""
             ),
+            "default_chat_service_id": str(
+                kb_row.get("default_chat_service_id") or ""
+            ),
+            "default_embedding_service_id": str(
+                kb_row.get("default_embedding_service_id") or ""
+            ),
         }
+
+        # 3. Resolve the inference service version UUIDs (chat / embedding)
+        #    BEFORE persisting anything (mirror Query): a rejected request must
+        #    not leave a user message behind. embedding必须与建索引的模型
+        #    一致，见 _pin_embedding_service_id。
+        try:
+            chat_service_id = await self._select_inference_service_id(
+                tenant_id=tenant_id,
+                role="chat",
+                explicit_id=request.chat_service_id,
+                legacy_names=[request.inference_service_name],
+                kb_row=kb_row,
+            )
+            # 旧 inference_service_name 只覆盖聊天模型，不进 embedding 解析
+            # 链（与 Query 同规则）：避免映射表把聊天模型选进 embedding leg。
+            embedding_service_id = await self._pin_embedding_service_id(
+                tenant_id=tenant_id,
+                context=context,
+                explicit_id=request.embedding_service_id,
+                kb_row=kb_row,
+            )
+        except RuntimeEndpointResolutionError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            return
 
         # 3-4. persist user message + Valkey cache (mirror Query).
         if self._pool is not None:
@@ -2018,11 +2457,6 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             else kb_cfg["score_threshold"]
         )
         retrieval_mode = request.retrieval_mode or kb_cfg["retrieval_mode"] or "hybrid"
-        inference_service_name = (
-            request.inference_service_name
-            or kb_cfg["default_inference_service"]
-            or ""
-        )
         vector_store_id = str(kb_row.get("vector_store_id") or "")
 
         # 6. Load chat history (includes current-turn user, already persisted).
@@ -2059,17 +2493,25 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             )
             self._orchestrators[tenant_id] = orch
 
-        # 7.5. Resolve per-model runtime endpoints (embed vs chat are distinct
+        # 7.5. Resolve per-service runtime endpoints (embed vs chat are distinct
         #      inference services → distinct endpoints). Strict on the Q&A
-        #      path: a missing/unresolvable model aborts instead of silently
+        #      path: a missing/unresolvable service aborts instead of silently
         #      falling back to the rag-engine server default.
-        embed_endpoint, embed_model = await self._resolve_required_runtime_endpoint(
-            tenant_id=tenant_id, model=kb_cfg["embedding_model"],
-            role="embedding", context=context,
+        embed_endpoint, embed_model, embed_version = (
+            await self._resolve_required_runtime_endpoint(
+                tenant_id=tenant_id,
+                inference_service_id=embedding_service_id,
+                role="embedding",
+                context=context,
+            )
         )
-        generate_endpoint, generate_model = await self._resolve_required_runtime_endpoint(
-            tenant_id=tenant_id, model=inference_service_name, role="chat",
-            context=context,
+        generate_endpoint, generate_model, generate_version = (
+            await self._resolve_required_runtime_endpoint(
+                tenant_id=tenant_id,
+                inference_service_id=chat_service_id,
+                role="chat",
+                context=context,
+            )
         )
 
         # 8. Delegate to orchestrator.query_stream (single source of gate
@@ -2094,12 +2536,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                     top_k=top_k,
                     score_threshold=score_threshold,
                     retrieval_mode=retrieval_mode,
-                    inference_service_name=generate_model or inference_service_name,
+                    inference_service_name=generate_model,
                     vector_store_id=vector_store_id,
-                    embedding_model=embed_model or kb_cfg["embedding_model"],
+                    embedding_model=embed_model,
                     history=history,
                     embed_runtime_endpoint=embed_endpoint,
                     generate_runtime_endpoint=generate_endpoint,
+                    model_version_id=generate_version or embed_version,
                 ):
                     yield ev
             except Exception as e:
@@ -2207,6 +2650,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         self, *, context: Any, tenant_id: str, kb_id: str, session_id: str,
         question: str, answer: str, sources: list[dict[str, Any]],
         input_tokens: int, output_tokens: int,
+        model_version_id: str = "",
     ) -> None:
         """Audit one Q&A turn into kb_audit_log (action ``kb.query``).
 
@@ -2228,6 +2672,10 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
             }
+            # 维度判断依据：记录本次答疑使用的具体模型版本（升级版本后
+            # 维度可能变化，版本变化在审计里可见）。
+            if model_version_id:
+                after_state["model_version_id"] = model_version_id
             async with self._pool.acquire() as conn:
                 async with conn.transaction():
                     await audit_repo.insert_audit_in_tx(
@@ -2435,9 +2883,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         top_k: int,
         score_threshold: float,
         retrieval_mode: str,
-        inference_service_name: str,
+        chat_service_id: str,
+        embedding_service_id: str,
         vector_store_id: str,
-        embedding_model: str = "",
         cache: Any,
         context: Any,
     ) -> QueryResult:
@@ -2476,20 +2924,28 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             )
             self._orchestrators[tenant_id] = orch
 
-        # 3. Resolve per-model runtime endpoints. The embedding model and the
-        #    chat model are two distinct inference services with distinct
-        #    endpoints; resolve each from its own model name so the embed and
+        # 3. Resolve per-service runtime endpoints. The embedding service and
+        #    the chat service are two distinct inference services with distinct
+        #    endpoints; resolve each from its own version UUID so the embed and
         #    generate legs connect to the right service. The Q&A path is
-        #    strict: a missing/unresolvable model aborts instead of silently
-        #    falling back to the rag-engine server default (三级回落链
-        #    request → KB 默认 → 报错).
-        embed_endpoint, embed_model = await self._resolve_required_runtime_endpoint(
-            tenant_id=tenant_id, model=embedding_model, role="embedding",
-            context=context,
+        #    strict: a missing/unresolvable service aborts instead of silently
+        #    falling back to the rag-engine server default (解析链
+        #    request 新字段 → 旧字段映射 → KB 新列 → KB 旧列映射 → 报错).
+        embed_endpoint, embed_model, embed_version = (
+            await self._resolve_required_runtime_endpoint(
+                tenant_id=tenant_id,
+                inference_service_id=embedding_service_id,
+                role="embedding",
+                context=context,
+            )
         )
-        generate_endpoint, generate_model = await self._resolve_required_runtime_endpoint(
-            tenant_id=tenant_id, model=inference_service_name, role="chat",
-            context=context,
+        generate_endpoint, generate_model, generate_version = (
+            await self._resolve_required_runtime_endpoint(
+                tenant_id=tenant_id,
+                inference_service_id=chat_service_id,
+                role="chat",
+                context=context,
+            )
         )
 
         # 4. Run the orchestrator.
@@ -2501,12 +2957,13 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             top_k=top_k,
             score_threshold=score_threshold,
             retrieval_mode=retrieval_mode,
-            inference_service_name=generate_model or inference_service_name,
+            inference_service_name=generate_model,
             vector_store_id=vector_store_id,
-            embedding_model=embed_model or embedding_model,
+            embedding_model=embed_model,
             history=history,
             embed_runtime_endpoint=embed_endpoint,
             generate_runtime_endpoint=generate_endpoint,
+            model_version_id=generate_version or embed_version,
         )
 
         return result
@@ -2524,8 +2981,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         get_kb gate → get_document (soft-delete filtered) →
         list_chunks_by_doc_paged (ORDER BY id ASC, id > $cursor).
         """
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+            ("doc_id", request.doc_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -2593,8 +3054,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         path kb_id → NOT_FOUND otherwise) → list_session_messages_paged
         (ORDER BY created_at ASC, id ASC composite keyset).
         """
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+            ("session_id", request.session_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -2661,8 +3126,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         (idempotent retry) records nothing, mirroring doc.delete's handling
         of repeated deletes.
         """
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+            ("session_id", request.session_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -2781,11 +3250,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         tenant_id = request.tenant_id or ""
         kb_id = request.kb_id or ""
         doc_id = request.doc_id or ""
-        if not tenant_id or not kb_id or not doc_id:
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "tenant_id, kb_id and doc_id are required",
-            )
+        if not _require_uuids(
+            context,
+            ("tenant_id", tenant_id),
+            ("kb_id", kb_id),
+            ("doc_id", doc_id),
+        ):
             return
         idem_key = request.idempotency_key
 
@@ -3175,11 +3645,9 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
 
         tenant_id = request.tenant_id or ""
         kb_id = request.kb_id or ""
-        if not tenant_id or not kb_id:
-            context.abort(
-                grpc.StatusCode.INVALID_ARGUMENT,
-                "tenant_id and kb_id are required",
-            )
+        if not _require_uuids(
+            context, ("tenant_id", tenant_id), ("kb_id", kb_id)
+        ):
             return
         idem_key = request.idempotency_key
 
@@ -3265,8 +3733,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         doc) group the citation takes the highest-score source. The citation
         id is uuid5-derived — deterministic, replay-stable, uuid-formatted.
         """
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -3369,8 +3840,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         last_active_at / last_query) → KBSession mapping with a composite
         keyset cursor (created_at DESC, id DESC).
         """
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -3426,11 +3900,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
 
     async def _get_kb_permissions(self, request, context) -> kb_pb.KBPermissions:
         # 1. validate (read path: no idempotency)
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
-            return
-        if not request.kb_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "kb_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -3464,11 +3938,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
 
     async def _get_kb_config(self, request, context) -> kb_pb.KBConfig:
         # 1. validate (read path: no idempotency)
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
-            return
-        if not request.kb_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "kb_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -3525,11 +3999,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT, "idempotency_key must be a uuid"
             )
             return
-        if not request.kb_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "kb_id is required")
-            return
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
             return
 
         # 2. value ranges on the explicitly-carried fields (align CreateKB;
@@ -3827,11 +4301,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT, "idempotency_key must be a uuid"
             )
             return
-        if not request.kb_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "kb_id is required")
-            return
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
             return
         # allowed_user_ids: each must be a valid uuid; dedupe preserving order
         allowed_user_ids: list[str] = []
@@ -4012,8 +4486,11 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         dicts (the proto carries them as JSON strings, same as
         KBChunk.custom_metadata).
         """
-        if not request.tenant_id:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "tenant_id is required")
+        if not _require_uuids(
+            context,
+            ("tenant_id", request.tenant_id),
+            ("kb_id", request.kb_id),
+        ):
             return
         if self._pool is None:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, "DB pool not configured")
@@ -4291,6 +4768,12 @@ def _kb_row_to_pb(row: dict[str, Any]) -> kb_pb.KnowledgeBase:
         retrieval_mode=row.get("retrieval_mode") or "",
         default_inference_service=str(
             row.get("default_inference_service") or ""
+        ),
+        default_chat_service_id=str(
+            row.get("default_chat_service_id") or ""
+        ),
+        default_embedding_service_id=str(
+            row.get("default_embedding_service_id") or ""
         ),
         status=row.get("status") or "",
         doc_count=row.get("doc_count") or 0,
@@ -4593,6 +5076,8 @@ def _kb_audit_snapshot(kb_row: dict[str, Any] | None) -> dict[str, Any] | None:
         "score_threshold": kb_row.get("score_threshold"),
         "retrieval_mode": kb_row.get("retrieval_mode"),
         "default_inference_service": kb_row.get("default_inference_service"),
+        "default_chat_service_id": kb_row.get("default_chat_service_id"),
+        "default_embedding_service_id": kb_row.get("default_embedding_service_id"),
         "status": kb_row.get("status"),
         "doc_count": kb_row.get("doc_count"),
     }

@@ -275,6 +275,7 @@ def _make_servicer(conn, *, vector_store=None, object_store=None):
     return KBServiceServicer(
         pool=_Pool(conn), vector_store=vector_store,
         object_store=object_store,
+        rag_engine_grpc_client_factory=lambda: _FakeRagEngineGrpc(),
     )
 
 
@@ -299,6 +300,19 @@ class _FakeObjectStore:
     async def remove_objects_by_prefix(self, **kwargs):
         self.calls.append(("remove_objects_by_prefix", kwargs))
         return 0
+
+
+class _FakeRagEngineGrpc:
+    """rag-engine gRPC fake: the CreateKB dimension probe needs a
+    deterministic embedding dimension (probe failure = create failure)."""
+
+    def __init__(self, dimension=1024):
+        self._dimension = dimension
+        self.embed_calls: list[dict] = []
+
+    async def embed(self, **kwargs):
+        self.embed_calls.append(kwargs)
+        return ([[0.0] * self._dimension], self._dimension)
 
 
 class _FakeVectorStore:
@@ -372,6 +386,8 @@ async def test_kb_create_success_writes_audit_in_same_tx():
         "score_threshold": 0.3, "retrieval_mode": "hybrid", "status": "active",
         "doc_count": 0,
         "default_inference_service": None,  # 未设置 → NULL 快照
+        "default_chat_service_id": None,
+        "default_embedding_service_id": None,
     }
     assert args[6] is None and args[7] is None     # no error on success
     # Same transaction as the kb INSERT (audit commits iff the KB does).

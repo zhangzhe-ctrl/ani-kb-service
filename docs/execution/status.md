@@ -92,7 +92,7 @@
 | flag 门控 | `git grep 'kb_parse_consumer_enabled'` / `git grep 'nats_parse_subject'` | flag 仅存注释与 ADR/status 历史记载；`tests/test_parse_consumer.py:1257-1258` 断言 `nats_parse_subject`/`kb_parse_consumer_enabled` 属性不存在（#064 回归守卫）；live 键仅 `nats_parse_subject_v2` |
 | NotifyDocumentUploaded | `git grep 'NotifyDocumentUploaded'` 全库 | app/proto/main.py/tests 零匹配（仅 docs/ ADR 与知会记录历史记载）；proto RPC 面 27 |
 | core_api 模块 | `git grep -iE 'core_api\|CoreClient'`（app/main.py/tests） | 零匹配 |
-| `app/generated` 散复制 | `git ls-files '*.proto'` + test_proto_contract 重生成比对 | 恰 4 个 .proto 全在 `proto/` 单一真源下（kb.v1/common.v1/rag.v1/inference.internal.v1），仓库内零散复制；`app/generated/*` 与 `app/rag_engine/rag_pb2*` 为 tracked 生成物，与源一致性由 12 项锁定版本重生成比对测试强制（通过） |
+| `app/generated` 散复制 | `git ls-files '*.proto'` + test_proto_contract 重生成比对 | 恰 4 个 .proto 全在 `proto/` 单一真源下（kb.v1/common.v1/rag.v1/inference.v1），仓库内零散复制；`app/generated/*` 与 `app/rag_engine/rag_pb2*` 为 tracked 生成物，与源一致性由 12 项锁定版本重生成比对测试强制（通过） |
 | 共享 async_tasks/outbox_events 读写 | SQL 形态 `git grep -iE '(into\|from\|update\|join)\s+(kb_)?(outbox_events\|async_tasks)\b'` | 实态 SQL 全部为 `kb_outbox_events`/`kb_operations`（kb 自有表，migrations 009/010）；裸 `outbox_events`/`async_tasks` 仅存解释性注释（含 #051 移除说明）；SQL 集中化门禁通过 |
 
 ### rag-engine 彻底无状态化核验（monorepo tracked 面，承接 #039/#064 验证记录）
@@ -133,7 +133,7 @@ monorepo 侧回滚 = revert 本次收尾 commit（恢复目录与各门禁 kb �
 | task 路由 D4 处置落档（ADR §D4/§五-阶段6） | Gateway `task_resources.go` 文件头处置注释（async_tasks 归 task 域资产、kb 自 #051 不再写共享表、演进期 task-service 就绪后接）+ 对接知会登记；不改 task 路由 | ✅ |
 | 前端上传链路切换确认（ADR §D1） | 上传三步流（Gateway → kb 预签名 → 直传 MinIO NodePort → Gateway → kb complete）e2e 全程 PASS；与 #049 前端排期知会闭环（P1I/P1J 知会保持有效，本批为切换完成确认） | ✅ |
 | P5A 移交契约面清偿 | monorepo `v1.yaml` completeDocumentUpload/getKnowledgeBaseObjectURL 补 `security`+`x-ani-authz`（v1/knowledge_base/create·read/tenant/[user]），`validate_services_contract.py` **2 error→0**（111 accepted warning 不变）+ 校验器单测 8 OK | ✅ |
-| P5A 移交 proto pin 断言恢复 | `tests/test_proto_contract.py` 镜像根三级解析修复（原 parents[2] 拆分布局下恒指向 Desktop 致 4 项 pin 恒 skip）；修复后 **22 passed / 0 skipped**——kb.v1/common.v1/rag.v1/inference.internal.v1 四对镜像逐字节 pin 在「本仓库 + 并排 monorepo repo/」工作区内真实强制（与手工 sha256 比对双证一致）；真独立检出仍按 P5A 语义 skip | ✅ |
+| P5A 移交 proto pin 断言恢复 | `tests/test_proto_contract.py` 镜像根三级解析修复（原 parents[2] 拆分布局下恒指向 Desktop 致 4 项 pin 恒 skip）；修复后 **22 passed / 0 skipped**——kb.v1/common.v1/rag.v1/inference.v1 四对镜像逐字节 pin 在「本仓库 + 并排 monorepo repo/」工作区内真实强制（与手工 sha256 比对双证一致）；真独立检出仍按 P5A 语义 skip | ✅ |
 | #066 环境复跑全链路（ADR §五-阶段4） | e2e 路径适配拆分布局（KB_ROOT/REPO 分离：kb=本仓库、rag-engine/gateway exe=monorepo），gateway 以 `KB_SERVICE_GRPC_ADDR=localhost:50053` 驱动本仓库进程：**PASS 59 / FAIL 0 / NOT_VERIFIED 3**（exit 0，tag=e2e066-1791600485，源码级 3/真实依赖级 32/产品链路级 27；较 #066 基线 +1 PASS=闸门① 检索空自然触发，3 条 not_verified 与基线相同，零回归）；SSE `token*→sources→done` 经新指向端到端 PASS | ✅ |
 | 部署级证据（real-k8s-lab/p5b_deploy_evidence_1010.sh） | ① gateway deployment env 指向 `kb-service.ani-system.svc.cluster.local:50053`；② kb-service Service endpoints `10.16.2.248:50053,10.16.2.248:8002`；③ 节点侧 ClusterIP:50053 HTTP/2 裸帧 gRPC Health/Check → http_code=200。e2e 期间集群 kb-service scale 0（NATS durable 竞争，components.md 既有约定）测后恢复 replicas=1（1/1 Running 已核实） | ✅ |
 | CODEOWNERS 状态（P5A「保留至 #069」两行重审） | `/repo/api/proto/kb/`（Go 镜像消费方）与 Gateway `kb_resources*`（路由代理代码）确认保留——切换是地址级而非代码迁移，两行属 monorepo 侧消费资产，共同审查领地不变；注释更新为切换完成态 | ✅ |

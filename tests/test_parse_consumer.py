@@ -54,6 +54,9 @@ DOC_ID = "33333333-3333-3333-3333-333333333333"
 STORAGE_PATH = f"{KB_ID}/{DOC_ID}"
 VECTOR_STORE_ID = "vs_kb_2222222222222222222222222"
 SUBJECT_V2 = "ani.tasks.kb.parse.v2"
+# inference service version UUIDs (migration 015)
+EMBED_SVC_ID = "aaaaaaaa-0000-0000-0000-00000000e3d0"
+CHAT_SVC_ID = "aaaaaaaa-0000-0000-0000-00000000c4a7"
 
 
 # ── Fakes ────────────────────────────────────────────────────────────────────
@@ -216,6 +219,14 @@ class _MockConn:
             return self._doc_row
         return None
 
+    async def fetch(self, sql, *args):
+        return []
+
+    async def fetchval(self, sql, *args):
+        # kb_inference_service_mapping lookup; the KB rows below carry the new
+        # service-id columns directly, so no legacy mapping is required.
+        return None
+
     async def execute(self, sql, *args):
         self.executes.append((sql, args))
         # complete_task_in_tx checks "UPDATE 1"
@@ -267,6 +278,8 @@ def _make_kb_row(vector_store_id=VECTOR_STORE_ID, embedding_model="bge-m3"):
         "vector_store_id": vector_store_id,
         "embedding_model": embedding_model,
         "chunk_size": 1024,
+        "default_embedding_service_id": EMBED_SVC_ID,
+        "default_chat_service_id": CHAT_SVC_ID,
     }
 
 
@@ -1269,35 +1282,41 @@ async def test_doc_deleted_mid_parse_skips_close_out():
 class _FakeInferenceClient:
     """Fake ResolveInternalEndpoint client for the resolver tests.
 
-    ``fail_for`` maps a model name → exception raised on resolve; every
-    other model resolves to a canned endpoint whose ``served_model_name``
-    is canonicalized (``<model>:canonical``) so tests can tell the
-    resolver's canonical name apart from the KB config name.
+    ``fail_for`` maps an inference service UUID → exception raised on
+    resolve; every other service resolves to a canned endpoint whose
+    ``served_model_name`` is derived from the UUID (``<served>:canonical``)
+    so tests can tell the resolver's canonical name apart from the KB config
+    name.
     """
+
+    SERVED = {EMBED_SVC_ID: "bge-m3", CHAT_SVC_ID: "qwen2.5-7b"}
 
     def __init__(self, *, fail_for=None, base_url="http://inference.test:8000"):
         self.fail_for = fail_for or {}
         self.base_url = base_url
         self.calls: list[tuple[str, str]] = []
 
-    async def resolve_endpoint(self, *, tenant_id, served_model_name):
-        self.calls.append((tenant_id, served_model_name))
-        exc = self.fail_for.get(served_model_name)
+    async def resolve_endpoint(self, *, inference_service_id, tenant_id):
+        self.calls.append((tenant_id, inference_service_id))
+        exc = self.fail_for.get(inference_service_id)
         if exc is not None:
             raise exc
         from types import SimpleNamespace
 
+        served = self.SERVED.get(inference_service_id, inference_service_id)
         return SimpleNamespace(
             base_url=self.base_url,
-            served_model_name=f"{served_model_name}:canonical",
-            task="embed",
-            status="running",
+            served_model_name=f"{served}:canonical",
+            inference_service_id=inference_service_id,
+            model_version_id=f"mv-{inference_service_id}",
         )
 
 
-def _embed_resolution_error(model="bge-m3", cause="no published inference service"):
+def _embed_resolution_error(
+    service_id=EMBED_SVC_ID, cause="no published inference service",
+):
     return (
-        f"cannot resolve inference runtime endpoint for model {model!r} "
+        f"cannot resolve service {service_id!r} "
         f"(tenant {TENANT_ID}): {cause}"
     )
 
@@ -1316,7 +1335,7 @@ async def test_resolver_failure_fails_doc_and_run_without_calling_rag():
     pool = _MockPool(doc_row=doc_row, kb_row=_make_kb_row())
     orchestrator = _FakeOrchestrator()
     client = _FakeInferenceClient(
-        fail_for={"bge-m3": RuntimeError("no published inference service")}
+        fail_for={EMBED_SVC_ID: RuntimeError("no published inference service")}
     )
     consumer = ParseConsumer(
         nats_client=nats,
@@ -1330,7 +1349,7 @@ async def test_resolver_failure_fails_doc_and_run_without_calling_rag():
 
     # No rag-engine call at all — the run never started.
     assert orchestrator.calls == []
-    assert client.calls == [(TENANT_ID, "bge-m3")]
+    assert client.calls == [(TENANT_ID, EMBED_SVC_ID)]
 
     # kb_documents got a terminal failed status carrying the reason.
     doc_updates = [
@@ -1371,7 +1390,7 @@ async def test_resolver_failure_does_not_downgrade_ready_document():
         orchestrator=orchestrator,
         subject=SUBJECT_V2,
         inference_service_client=_FakeInferenceClient(
-            fail_for={"bge-m3": RuntimeError("no published inference service")}
+            fail_for={EMBED_SVC_ID: RuntimeError("no published inference service")}
         ),
     )
 
@@ -1405,7 +1424,7 @@ async def test_resolver_failure_without_task_id_still_fails_doc():
         orchestrator=orchestrator,
         subject=SUBJECT_V2,
         inference_service_client=_FakeInferenceClient(
-            fail_for={"bge-m3": RuntimeError("no published inference service")}
+            fail_for={EMBED_SVC_ID: RuntimeError("no published inference service")}
         ),
     )
 
@@ -1441,7 +1460,7 @@ async def test_resolver_success_passes_endpoints_and_canonical_models():
 
     await consumer.process_message(_make_payload())
 
-    assert client.calls == [(TENANT_ID, "bge-m3"), (TENANT_ID, "qwen2.5-7b")]
+    assert client.calls == [(TENANT_ID, EMBED_SVC_ID), (TENANT_ID, CHAT_SVC_ID)]
     call = orchestrator.calls[0]
     assert call["embed_runtime_endpoint"] == "http://inference.test:8000"
     assert call["generate_runtime_endpoint"] == "http://inference.test:8000"
@@ -1465,7 +1484,7 @@ async def test_chat_resolver_failure_only_skips_summary():
         orchestrator=orchestrator,
         subject=SUBJECT_V2,
         inference_service_client=_FakeInferenceClient(
-            fail_for={"qwen2.5-7b": RuntimeError("not running")}
+            fail_for={CHAT_SVC_ID: RuntimeError("not running")}
         ),
     )
 
@@ -1497,6 +1516,7 @@ async def test_no_resolver_client_keeps_empty_endpoints():
     assert call["embed_runtime_endpoint"] == ""
     assert call["generate_runtime_endpoint"] == ""
     assert call["embedding_model"] == "bge-m3"
+    assert call["generate_model"] == ""
 
 
 # ── config (KB-SPLIT-P4A: v2 sole path, no flag) ─────────────────────────────
