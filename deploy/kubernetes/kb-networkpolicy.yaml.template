@@ -1,0 +1,55 @@
+# S3-KB-CONTROL 部署强制前提：kb-service 入站网络边界。
+#
+# 本策略与 kb.yaml.template 一起构成 kb-service 的正式部署入口。只有满足
+# 以下条件的集群才允许启用 KB lifecycle（FenceTenantKB/DrainTenantKB/
+# DisposeTenantKB/CheckTenantKBDisposition/GetComponentCommand）：
+#   1. CNI 实际执行 NetworkPolicy（只创建对象不执行没有意义）；
+#   2. 本策略已按现场命名空间/标签核对并应用。
+#
+# 允许的入站：
+#   - TCP 50053（gRPC）：仅 ani-system 命名空间中带
+#     app.kubernetes.io/name=ani-governance 的 Pod。当前 governance Chart
+#     (charts/ani-governance/templates/_helpers.tpl selectorLabels) 使用
+#     app.kubernetes.io/name / app.kubernetes.io/instance /
+#     app.kubernetes.io/component=server；这里按稳定 name label 选择，避免
+#     Release 名称变化时误拒。
+#   - TCP 8002（health/readyz/metrics）：仅 ani-system 命名空间中任意 Pod。
+#     kubelet 探针通常由节点发起、不按 Pod 入站策略处理；若现场 CNI 将节点
+#     探针也视为 Pod 入站，按 CNI 文档配置节点探针例外，并确认探针通过。
+#   - 其他入站一律拒绝；tenant-* 租户命名空间不匹配任何 from 规则。
+#
+# 命名空间不是 ani-platform 时，同步替换 metadata.namespace 与
+# kubernetes.io/metadata.name。使用前按现场 governance Deployment 的实际
+# Pod label 核对 app.kubernetes.io/name；若 Governance 不是该 label，必须
+# 修改本策略后才启用 lifecycle。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kb-service
+  namespace: ani-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: kb-service
+  policyTypes:
+    - Ingress
+  ingress:
+    # lifecycle/gRPC：只允许 governance Pod。
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ani-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ani-governance
+      ports:
+        - protocol: TCP
+          port: 50053
+    # health/readyz/metrics：只允许 ani-system 的采集/探针来源。
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ani-system
+      ports:
+        - protocol: TCP
+          port: 8002

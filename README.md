@@ -65,7 +65,7 @@ app/
   observability/            领域指标与日志关联
   generated/                kb.v1 / common.v1 生成物
 proto/                      契约单一真源（kb / common / rag / inference 四组）
-migrations/                 PostgreSQL 迁移 000-014
+migrations/                 PostgreSQL 迁移 000-017
 scripts/                    架构与迁移门禁脚本
 rag-engine/                 同仓的解析引擎服务（独立门禁与发布）
 tests/                      单元与契约测试
@@ -85,9 +85,9 @@ python -m venv .venv
 cp .env.example .env
 #    至少填 DATABASE_URL / RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY / KB_EMBEDDING_MODEL
 
-# 3. 数据库迁移（按序 000 → 015）
+# 3. 数据库迁移（按序 000 → 017）
 psql "$DATABASE_URL" -f migrations/000_kb_dedicated_roles.sql
-#    ... 依次执行至 015_kb_inference_service_id.sql
+#    ... 依次执行至 017_kb_disposal_items.sql
 
 # 4. 启动（uvicorn :8002 + gRPC :50053 单进程）
 python main.py

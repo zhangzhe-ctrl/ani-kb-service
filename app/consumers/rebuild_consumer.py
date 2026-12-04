@@ -71,6 +71,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from typing import Any, Protocol, runtime_checkable
 
 import asyncpg
@@ -87,6 +88,7 @@ from app.observability.correlation import corr
 from app.repositories import operation as operation_repo
 from app.repositories import document as doc_repo
 from app.repositories import knowledge_base as kb_repo
+from app.repositories import tenant_lifecycle as tenant_lifecycle_repo
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +181,8 @@ class RebuildConsumer:
         self._semaphore: asyncio.Semaphore | None = None
         self._pending: set[asyncio.Task] = set()
         self._stopped = True
+        # S3-KB-CONTROL: owner identity for claimed REBUILD work.
+        self._work_owner = f"kb-rebuild:{uuid.uuid4()}"
 
     async def _resolve_runtime_endpoint(
         self, *, tenant_id: str, inference_service_id: str
@@ -327,6 +331,59 @@ class RebuildConsumer:
                 except asyncio.CancelledError:
                     pass
 
+    async def _claim_rebuild_work(
+        self, *, tenant_id: str, original_id: str
+    ) -> dict[str, Any] | None:
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                return await tenant_lifecycle_repo.claim_tenant_work_in_tx(
+                    conn,
+                    tenant_id=tenant_id,
+                    work_kind="REBUILD",
+                    original_id=original_id,
+                    owner_id=self._work_owner,
+                    epoch=1,
+                    # A redelivery may finish work accepted before a Fence;
+                    # it must never start a new rebuild under a closed tenant.
+                    allow_closing_takeover=True,
+                )
+
+    async def _finish_work(
+        self,
+        work: dict[str, Any] | None,
+        *,
+        result: dict[str, Any],
+    ) -> None:
+        if work is None or not work.get("work_id"):
+            return
+        try:
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    await tenant_lifecycle_repo.finish_tenant_work_in_tx(
+                        conn,
+                        work_id=str(work["work_id"]),
+                        owner_id=str(work.get("owner_id") or ""),
+                        epoch=int(work.get("epoch") or 0),
+                        result=result,
+                    )
+        except Exception as exc:  # noqa: BLE001 — work close is best-effort
+            logger.warning(
+                "rebuild_consumer: failed to finish work %s: %s",
+                work.get("work_id"), exc,
+            )
+
+    async def _tenant_is_closing(self, tenant_id: str) -> bool:
+        try:
+            async with self._pool.acquire() as conn:
+                fence = await tenant_lifecycle_repo.get_tenant_fence(
+                    conn,
+                    tenant_id=tenant_id,
+                    scope_key=tenant_lifecycle_repo.tenant_scope_key(),
+                )
+        except Exception:  # noqa: BLE001 — absence/DB error keeps original work
+            return False
+        return fence is not None and str(fence.get("state")) != "OPEN"
+
     async def process_message(self, payload: dict[str, Any]) -> None:
         """Run the full-KB rebuild for one task payload.
 
@@ -366,6 +423,74 @@ class RebuildConsumer:
                 "running rebuild without task tracking %s", kb_id, corr_ctx,
             )
 
+        # S3-KB-CONTROL: claim real work before acquiring/running. A CLOSING
+        # tenant refuses a new rebuild; a redelivery takes over a stale lease
+        # with an epoch bump so the old worker's finish cannot close the task.
+        try:
+            work = await self._claim_rebuild_work(
+                tenant_id=tenant_id, original_id=task_id or kb_id
+            )
+        except Exception:
+            logger.exception(
+                "rebuild_consumer: failed to claim rebuild work for kb %s %s",
+                kb_id, corr_ctx,
+            )
+            raise  # leave unacked for ack_wait redelivery
+        work_outcome = str((work or {}).get("_outcome") or "")
+        if work_outcome == "closing":
+            logger.info(
+                "rebuild_consumer: tenant %s is closing; refusing new rebuild "
+                "for kb %s and closing task %s", tenant_id, kb_id, task_id,
+            )
+            if task_id:
+                try:
+                    async with self._pool.acquire() as conn:
+                        async with conn.transaction():
+                            await tenant_lifecycle_repo.close_operation_for_tenant_closing_in_tx(
+                                conn, tenant_id=tenant_id, operation_id=task_id
+                            )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "rebuild_consumer: failed to close task %s for "
+                        "TENANT_CLOSING: %s", task_id, exc,
+                    )
+            return
+        if work_outcome == "closing_takeover":
+            logger.info(
+                "rebuild_consumer: tenant %s is closing; taking over the "
+                "redelivered rebuild work to close kb %s and task %s",
+                tenant_id, kb_id, task_id,
+            )
+            await self._close_taken_over_work_for_closing(
+                tenant_id=tenant_id, task_id=task_id, work=work
+            )
+            return
+        if work_outcome == "already_done":
+            logger.warning(
+                "rebuild_consumer: rebuild work for kb %s is already done; "
+                "closing any leftover task row %s", kb_id, corr_ctx,
+            )
+            if task_id:
+                result = work.get("result") or {}
+                status = (
+                    "failed"
+                    if str(result.get("status") or "") == "failed"
+                    else "completed"
+                )
+                await self._complete(
+                    tenant_id, task_id, status=status,
+                    result={"duplicate_delivery": True},
+                    failed_doc_ids=[],
+                    work=work,
+                )
+            return
+        if work_outcome in ("in_flight", "unknown"):
+            logger.warning(
+                "rebuild_consumer: rebuild work for kb %s is %s; not starting "
+                "another run %s", kb_id, work_outcome, corr_ctx,
+            )
+            return
+
         # 1. mark the operation running (no-op without a task_id). The
         #    conditional UPDATE (non-terminal → running) is the idempotency
         #    gate for at-least-once redelivery: a duplicate delivery finds
@@ -392,11 +517,16 @@ class RebuildConsumer:
                         "terminal (duplicate delivery or already processed); "
                         "skipping rebuild %s", task_id, kb_id, corr_ctx,
                     )
+                    await self._finish_work(
+                        work,
+                        result={"status": "skipped", "reason": "OPERATION_TERMINAL"},
+                    )
                     return
 
         kb_restored = False
         failed_doc_ids: list[str] = []
         succeeded = 0
+        stopped_by_close = False
         try:
             # 2. resolve KB metadata (vector store / embedding model /
             #    chunk_size drive every document parse).
@@ -414,6 +544,7 @@ class RebuildConsumer:
                         tenant_id, task_id, status="failed",
                         result={"error": "knowledge base not found"},
                         failed_doc_ids=[],
+                        work=work,
                     )
                 return
             vector_store_id = str(kb_row.get("vector_store_id") or "")
@@ -434,6 +565,7 @@ class RebuildConsumer:
                         tenant_id, task_id, status="failed",
                         result={"error": "kb has no vector_store_id"},
                         failed_doc_ids=[],
+                        work=work,
                     )
                 return
 
@@ -468,6 +600,7 @@ class RebuildConsumer:
                     await self._complete(
                         tenant_id, task_id, status="failed",
                         result={"error": str(exc)}, failed_doc_ids=[],
+                        work=work,
                     )
                 return
 
@@ -499,6 +632,7 @@ class RebuildConsumer:
                     await self._complete(
                         tenant_id, task_id, status="failed",
                         result={"error": str(exc)}, failed_doc_ids=[],
+                        work=work,
                     )
                 return
             embed_runtime_endpoint = resolved_embed.base_url if resolved_embed else ""
@@ -534,6 +668,26 @@ class RebuildConsumer:
             #     EMBEDDING_DIM。重建失败直接终止本次 rebuild（任务 failed，
             #     KB 状态经 finally 恢复 active）；不继续解析，避免旧向量被删
             #     后文档半新半旧。
+            # S3-KB-CONTROL: never start the destructive collection recreate
+            # after a close fence. The rebuild was accepted before Fence, but
+            # this phase is the new external mutation; stop here and let the
+            # close worker own disposal.
+            if await self._tenant_is_closing(tenant_id):
+                logger.info(
+                    "rebuild_consumer: tenant %s closing; stopping rebuild of "
+                    "kb %s before collection recreate %s",
+                    tenant_id, kb_id, corr_ctx,
+                )
+                if task_id:
+                    await self._complete(
+                        tenant_id, task_id, status="failed",
+                        result={"error": "TENANT_CLOSING",
+                                "stopped_by_close": True},
+                        failed_doc_ids=[],
+                        work=work,
+                    )
+                return
+
             if self._vector_store is not None:
                 dim = 0
                 try:
@@ -571,6 +725,7 @@ class RebuildConsumer:
                             tenant_id, task_id, status="failed",
                             result={"error": f"milvus collection recreate failed: {exc}"},
                             failed_doc_ids=[],
+                            work=work,
                         )
                     return
 
@@ -589,6 +744,15 @@ class RebuildConsumer:
             # 4. sequential per-document rebuild (D1: reset then parse —
             #    the reset makes the orchestrator's ready-skip inert).
             for idx, doc_id in enumerate(doc_ids, start=1):
+                if await self._tenant_is_closing(tenant_id):
+                    stopped_by_close = True
+                    logger.info(
+                        "rebuild_consumer: tenant %s closing; stopping rebuild "
+                        "of kb %s at document %s %s",
+                        tenant_id, kb_id, doc_id,
+                        corr(kb_id=kb_id, doc_id=doc_id, run_id=task_id),
+                    )
+                    break
                 doc_ctx = corr(kb_id=kb_id, doc_id=doc_id, run_id=task_id)
                 async with self._pool.acquire() as conn:
                     doc_row = await doc_repo.get_document(
@@ -687,21 +851,57 @@ class RebuildConsumer:
         # 7. terminal task state (after the finally-side KB restore so the
         #    KB is active by the time the client polls the task).
         if task_id:
-            status = "failed" if (failed_doc_ids and succeeded == 0) else "completed"
+            if stopped_by_close:
+                status = "failed"
+            else:
+                status = (
+                    "failed"
+                    if (failed_doc_ids and succeeded == 0)
+                    else "completed"
+                )
             await self._complete(
                 tenant_id, task_id, status=status,
                 result={
                     "total": len(failed_doc_ids) + succeeded,
                     "succeeded": succeeded,
                     "failed_doc_ids": failed_doc_ids,
+                    **({"stopped_by_close": True} if stopped_by_close else {}),
                 },
                 failed_doc_ids=failed_doc_ids,
+                work=work,
             )
         logger.info(
             "rebuild_consumer: kb %s rebuild done (succeeded=%d failed=%d "
             "kb_restored=%s) %s",
             kb_id, succeeded, len(failed_doc_ids), kb_restored, corr_ctx,
         )
+
+    async def _close_taken_over_work_for_closing(
+        self, *, tenant_id: str, task_id: str, work: dict[str, Any]
+    ) -> None:
+        """Close the original task and the work taken over after a Fence.
+
+        Both terminal records commit in one transaction and only then does
+        _handle ACK the message. Failures propagate so the message stays
+        unacked for a redelivery (which sees DONE or takes over again).
+        """
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                if task_id:
+                    await tenant_lifecycle_repo.close_operation_for_tenant_closing_in_tx(
+                        conn, tenant_id=tenant_id, operation_id=task_id
+                    )
+                finished = await tenant_lifecycle_repo.finish_tenant_work_in_tx(
+                    conn,
+                    work_id=str(work["work_id"]),
+                    owner_id=str(work.get("owner_id") or ""),
+                    epoch=int(work.get("epoch") or 0),
+                    result={"status": "failed", "reason_code": "TENANT_CLOSING"},
+                )
+                if finished is None:
+                    raise RuntimeError(
+                        "closing takeover lost ownership of tenant work"
+                    )
 
     async def _complete(
         self,
@@ -711,17 +911,36 @@ class RebuildConsumer:
         status: str,
         result: dict[str, Any],
         failed_doc_ids: list[str],
+        work: dict[str, Any] | None = None,
     ) -> None:
-        """Close the kb_operations row with the rebuild outcome (best-effort)."""
+        """Close the original work row and the kb_operations task atomically."""
         try:
             async with self._pool.acquire() as conn:
-                await operation_repo.complete_operation(
-                    conn,
-                    tenant_id=tenant_id,
-                    operation_id=task_id,
-                    result=result,
-                    status=status,
-                )
+                async with conn.transaction():
+                    if work is not None:
+                        finished = await tenant_lifecycle_repo.finish_tenant_work_in_tx(
+                            conn,
+                            work_id=str(work["work_id"]),
+                            owner_id=str(work.get("owner_id") or ""),
+                            epoch=int(work.get("epoch") or 0),
+                            result={
+                                "status": status,
+                                "failed_doc_ids": failed_doc_ids,
+                            },
+                        )
+                        if finished is None:
+                            logger.warning(
+                                "rebuild_consumer: stale worker for task %s; "
+                                "skipping task close", task_id,
+                            )
+                            return
+                    await operation_repo.complete_operation_in_tx(
+                        conn,
+                        tenant_id=tenant_id,
+                        operation_id=task_id,
+                        result=result,
+                        status=status,
+                    )
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "rebuild_consumer: failed to close task %s (%d failed docs): %s %s",

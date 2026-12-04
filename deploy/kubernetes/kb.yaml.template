@@ -2,6 +2,11 @@
 # 敏感凭据（含带密码的 NATS_URL / VALKEY_URL）经 ani-kb-credentials Secret
 # 注入（见 secrets.yaml.template）。kb-service 与 rag-engine 部署在同一命名
 # 空间（示例 ani-platform，按现场调整；命名与镜像名/既有部署约定一致）。
+#
+# S3-KB-CONTROL 强制前提：启用 KB lifecycle 前必须同时应用
+# deploy/kubernetes/kb-networkpolicy.yaml.template（gRPC 只允许 ani-system 的
+# governance Pod；HTTP 只允许 ani-system），并按 README 第 5 节验证。未部署
+# 或 CNI 不执行 NetworkPolicy 时不得启用 KB lifecycle。
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -27,6 +32,16 @@ data:
   RUSTFS_BUCKET: ani-kb-docs
   RUSTFS_REGION: us-east-1
   RUSTFS_PRESIGN_TTL_SECONDS: "900"
+  # S3-KB-CONTROL（tenant-space v1.8.4）：KB 生命周期栅栏 scope。必须与
+  # Gov close-owners.json 中 owner_service="kb" 行的 scope_key 完全一致。
+  KB_TENANT_SCOPE_KEY: "kb"
+  # PURGE 的上传静止能力声明：legacy 上限必须是部署历史真实最大预签名
+  # 有效期；request duration 必须是已实测的 PUT 最长请求时长，且 verified
+  # 置 true 才放行非空租户的 PURGE。未验证时保持 0/false，预检返回
+  # UPLOADS_NOT_QUIESCED。
+  KB_UPLOAD_CLOSE_LEGACY_MAX_TTL_SECONDS: "0"
+  KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_SECONDS: "0"
+  KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_VERIFIED: "false"
   # 推理服务控制面（inference.v1.InferenceServiceManager/ResolveInternalEndpoint）：
   # 按 inference_service_id（版本 UUID）解析出该租户的运行地址。kb-service
   # 五个模型调用入口（Query / Query 流式 / Retrieve / parse / rebuild）统一

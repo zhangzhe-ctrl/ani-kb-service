@@ -44,7 +44,12 @@ from app.api import grpc_server as _grpc_server_module
 from app.api.grpc_server import KBServiceServicer, _start_grpc_loop
 from app.core.config import settings
 from app.generated.kb.v1 import kb_service_pb2_grpc as pb_grpc
+from app.generated.kb.v1 import tenant_lifecycle_pb2_grpc as lifecycle_grpc
 from app.observability import metrics
+from app.services.tenant_lifecycle import (
+    TenantKBLifecycleServicer,
+    TenantLifecycleService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +73,7 @@ _rag_engine_grpc = None                      # Plan step 6: rag-engine gRPC clie
 _query_rag_engine_grpc = None                 # Query path client (dedicated gRPC loop)
 _inference_service_grpc = None                # inference-service client (parse/rebuild, uvicorn loop)
 _query_inference_service_grpc = None          # Query path inference-service client (dedicated gRPC loop)
+_lifecycle_drain_task: asyncio.Task | None = None  # S3-KB-CONTROL drain reconciler
 
 
 async def _build_pool() -> asyncpg.Pool:
@@ -248,9 +254,37 @@ def _start_grpc_server(
         ),
         server,
     )
+    # S3-KB-CONTROL/S3-KB-DATA: trusted governance:tenant-space lifecycle
+    # surface, sharing the same connection/client infrastructure as KBService.
+    lifecycle_service = TenantLifecycleService(
+        pool=pool, session_cache=session_cache
+    )
+    lifecycle_grpc.add_TenantKBLifecycleServiceServicer_to_server(
+        TenantKBLifecycleServicer(lifecycle_service), server
+    )
     server.add_insecure_port(f"[::]:{settings.grpc_port}")
     server.start()
     return server
+
+
+async def _run_drain_reconciler(service: TenantLifecycleService) -> None:
+    """Advance accepted Drain/Dispose lifecycle commands.
+
+    Drain cannot report DRAINED until every original KB_CREATE collection
+    result, parse/rebuild/query work and signed upload window is converged.
+    DisposeTenantKB must then finish the persisted per-KB catalog/vector/
+    object phases after a process restart. GetComponentCommand stays
+    read-only, so this worker performs the periodic re-evaluation/continuation.
+    """
+    while True:
+        try:
+            await service.reconcile_drains()
+            await service.reconcile_disposals()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — one bad tenant must not stop others
+            logger.exception("tenant lifecycle reconciler failed")
+        await asyncio.sleep(5.0)
 
 
 @asynccontextmanager
@@ -259,6 +293,7 @@ async def lifespan(app: FastAPI):
     global _db_pool, _outbox_pool, _outbox_dispatcher, _nats_client, _session_cache, _grpc_server
     global _parse_consumer, _rag_engine_grpc, _query_rag_engine_grpc, _rebuild_consumer
     global _inference_service_grpc, _query_inference_service_grpc
+    global _lifecycle_drain_task
 
     # 1. start the dedicated gRPC event loop on a background thread
     _start_grpc_loop()
@@ -406,6 +441,13 @@ async def lifespan(app: FastAPI):
             "outbox dispatcher started (subject=%s)",
             settings.nats_parse_subject_v2,
         )
+
+    # S3-KB-CONTROL: periodic Drain reconciler on the uvicorn loop. It uses
+    # the outbox pool (same DB) and only advances lifecycle command rows.
+    _lifecycle_drain_task = asyncio.create_task(
+        _run_drain_reconciler(TenantLifecycleService(pool=_outbox_pool)),
+        name="kb-tenant-drain-reconciler",
+    )
     # 6. start the gRPC server in a background thread with the gRPC-loop pool
     # Build the RetrieveService and RagEngineGRPCClient factories for the
     # QueryOrchestrator path.
@@ -479,6 +521,12 @@ async def lifespan(app: FastAPI):
         _grpc_server.stop(grace=5)
     if _outbox_dispatcher is not None:
         await _outbox_dispatcher.stop()
+    if _lifecycle_drain_task is not None:
+        _lifecycle_drain_task.cancel()
+        try:
+            await _lifecycle_drain_task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
     # D1 向量自管（issue-056）：best-effort 释放 Milvus channel。client 按操作
     # 时的 running loop 分池（跨 loop 缺陷修复，KB-SPLIT-P1G 真实 Milvus 冒烟
     # 确认）：先在 uvicorn loop 关 parse/rebuild insert 用的 client，再镜像下方

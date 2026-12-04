@@ -13,7 +13,7 @@ EMBEDDING_MODEL / EMBEDDING_DIM). Extra env vars are ignored
 """
 from pathlib import Path
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # kb-service 自有 .env（本服务仓库根，随 KB-SPLIT-P5 整目录迁出——ADR
@@ -167,6 +167,26 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("VALKEY_URL", "REDIS_URL"),
     )
 
+    # S3-KB-CONTROL (tenant-space v1.8.4): stable deployment scope used by the
+    # KB tenant fence. Gov's close-owners.json must use the same value for the
+    # `kb` owner; every new KB acceptance locks this exact (tenant, scope) row
+    # so it is serialized with FenceTenantKB.
+    kb_tenant_scope_key: str = Field(
+        default="kb",
+        validation_alias=AliasChoices("KB_TENANT_SCOPE_KEY"),
+    )
+
+    # S3-KB-CONTROL: upload-window quiescence contract used by
+    # CheckTenantKBDisposition (PURGE) and DrainTenantKB. The historical
+    # presign upper bound must be the deployment's real maximum signing TTL,
+    # not today's default; request duration is the verified upper bound for an
+    # already-started PUT. Without these deployed/verified values the owner
+    # reports UPLOADS_NOT_QUIESCED instead of pretending the write channel is
+    # closed.
+    kb_upload_close_legacy_max_ttl_seconds: int = 0
+    kb_upload_close_max_request_duration_seconds: float = 0.0
+    kb_upload_close_max_request_duration_verified: bool = False
+
     # Embedding model — KB-SPLIT-P3A (issue-061, ADR 0001 §一-1.4 /
     # §五-阶段3): renamed to kb-dedicated keys KB_EMBEDDING_MODEL /
     # KB_EMBEDDING_DIM and declares the source explicitly (kb's own .env).
@@ -198,6 +218,13 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @field_validator("kb_tenant_scope_key")
+    @classmethod
+    def _validate_kb_tenant_scope_key(cls, value: str) -> str:
+        if not (value or "").strip():
+            raise ValueError("KB_TENANT_SCOPE_KEY must not be empty")
+        return value
 
 
 settings = Settings()

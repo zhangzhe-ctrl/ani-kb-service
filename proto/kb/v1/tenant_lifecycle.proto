@@ -1,0 +1,140 @@
+syntax = "proto3";
+
+package kb.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/kubercloud/ani/pkg/generated/pb/kb/v1;kbv1";
+
+// TenantKBLifecycleService is the trusted governance:tenant-space surface for
+// tenant-space close control of KB assets (S3-KB-CONTROL). It is intentionally
+// separate from the tenant-facing KBService: only the trusted governance
+// identity (x-ani-actor=governance:tenant-space, x-ani-tenant-id=<uuid>) may
+// call these RPCs, and every command is bound to the tenant UUID in its body.
+//
+// Fence/Drain are owner-side controls:
+//   - FenceTenantKB atomically stops all new KB acceptance in the tenant and
+//     freezes the disposition/retention policy.
+//   - DrainTenantKB waits until all originally accepted work, external
+//     collection creation, and signed upload windows are converged.
+//   - DisposeTenantKB is the close-worker entry point for data disposal. The
+//     S3-KB-CONTROL delivery only provides the gate/admission path; the
+//     catalog/vector/object disposal core is delivered by S3-KB-DATA.
+// CheckTenantKBDisposition is a read-only capability/asset inventory.
+service TenantKBLifecycleService {
+  rpc CheckTenantKBDisposition(CheckTenantKBDispositionRequest)
+      returns (CheckTenantKBDispositionResponse);
+  rpc FenceTenantKB(FenceTenantKBRequest) returns (TenantComponentResult);
+  rpc DrainTenantKB(DrainTenantKBRequest) returns (TenantComponentResult);
+  rpc DisposeTenantKB(DisposeTenantKBRequest) returns (TenantComponentResult);
+  rpc GetComponentCommand(GetComponentCommandRequest)
+      returns (TenantComponentResult);
+}
+
+enum DataDisposition {
+  DATA_DISPOSITION_UNSPECIFIED = 0;
+  DATA_DISPOSITION_RETAIN = 1;
+  DATA_DISPOSITION_PURGE = 2;
+}
+
+enum ComponentPhase {
+  COMPONENT_PHASE_UNSPECIFIED = 0;
+  COMPONENT_PHASE_ACCEPTED = 1;
+  COMPONENT_PHASE_RUNNING = 2;
+  COMPONENT_PHASE_SUCCEEDED = 3;
+  COMPONENT_PHASE_BLOCKED = 4;
+  COMPONENT_PHASE_REVIEW = 5;
+  COMPONENT_PHASE_CANCELLED = 6;
+  COMPONENT_PHASE_TERMINATED = 7;
+}
+
+enum ComponentEffect {
+  COMPONENT_EFFECT_UNSPECIFIED = 0;
+  COMPONENT_EFFECT_PREPARED = 1;
+  COMPONENT_EFFECT_FENCED = 2;
+  COMPONENT_EFFECT_DRAINED = 3;
+  COMPONENT_EFFECT_RETAINED = 4;
+  COMPONENT_EFFECT_RETIRED = 5;
+  COMPONENT_EFFECT_SETTLED = 6;
+}
+
+enum RetirementEffect {
+  RETIREMENT_EFFECT_UNSPECIFIED = 0;
+  RETIREMENT_EFFECT_DELETED = 1;
+  RETIREMENT_EFFECT_HANDED_OFF = 2;
+  RETIREMENT_EFFECT_NOT_CREATED = 3;
+}
+
+// BaseRef mirrors contracts/01 §2. KB has no tenant Namespace dependency, so
+// lifecycle commands normally leave it unset; the field is kept so the shared
+// command shape stays wire-compatible across owners.
+message BaseRef {
+  string cluster_id = 1;
+  string namespace_name = 2;
+  string namespace_uid = 3;
+}
+
+// TenantComponentCommand is the shared owner command envelope
+// (contracts/01 §2). Field numbers are fixed across owners.
+message TenantComponentCommand {
+  string resource_tenant_id = 1;
+  string command_id = 2;
+  string component_code = 3;
+  string scope_key = 4;
+  optional uint64 target_revision = 5;
+  optional BaseRef base_space = 6;
+  optional DataDisposition disposition = 7;
+  optional string retention_ref = 8;
+  optional google.protobuf.Timestamp retention_until = 9;
+  string operation_id = 10;
+}
+
+message TenantComponentResult {
+  string command_id = 1;
+  string resource_tenant_id = 2;
+  optional string owner_operation_id = 3;
+  ComponentPhase phase = 4;
+  optional uint64 applied_revision = 5;
+  string reason_code = 6;
+  string reason_message = 7;
+  bool retryable = 8;
+  optional string result_ref = 9;
+  google.protobuf.Timestamp observed_at = 10;
+  optional ComponentEffect effect = 11;
+  optional uint32 retry_after_seconds = 12;
+  optional string owner_phase = 13;
+  optional RetirementEffect retirement_effect = 14;
+  optional string closed_by_operation_id = 15;
+}
+
+message CheckTenantKBDispositionRequest {
+  string resource_tenant_id = 1;
+  string scope_key = 2;
+  DataDisposition disposition = 3;
+  optional string retention_ref = 4;
+}
+
+message CheckTenantKBDispositionResponse {
+  bool supported = 1;
+  string reason_code = 2;
+  uint64 asset_count = 3;
+  bool unknown = 4;
+  google.protobuf.Timestamp checked_at = 5;
+}
+
+message FenceTenantKBRequest {
+  TenantComponentCommand command = 1;
+}
+
+message DrainTenantKBRequest {
+  TenantComponentCommand command = 1;
+}
+
+message DisposeTenantKBRequest {
+  TenantComponentCommand command = 1;
+}
+
+message GetComponentCommandRequest {
+  string resource_tenant_id = 1;
+  string command_id = 2;
+}

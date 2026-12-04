@@ -99,6 +99,18 @@ def _sha256(path):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
+def _generated_content_sha256(path):
+    """Line-ending-insensitive hash for protoc outputs.
+
+    Git checkout on Windows may expand LF to CRLF (core.autocrlf=true) while
+    protoc writes LF; the generated *content* is identical. CI (Linux) and
+    the committed blob are LF, so normalize only for the generated-artifact
+    comparison (the cross-repo pin checks above remain byte-identical).
+    """
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read().replace(b"\r\n", b"\n")).hexdigest()
+
+
 # ── 1/2. pin：两侧源逐字节一致（byte-identical）─────────────────────────────
 
 
@@ -138,6 +150,9 @@ _GENERATED_ARTIFACTS = (
     "app/generated/kb/v1/kb_service_pb2.py",
     "app/generated/kb/v1/kb_service_pb2.pyi",
     "app/generated/kb/v1/kb_service_pb2_grpc.py",
+    "app/generated/kb/v1/tenant_lifecycle_pb2.py",
+    "app/generated/kb/v1/tenant_lifecycle_pb2.pyi",
+    "app/generated/kb/v1/tenant_lifecycle_pb2_grpc.py",
     "app/generated/common/v1/common_pb2.py",
     "app/generated/common/v1/common_pb2.pyi",
     "app/generated/common/v1/common_pb2_grpc.py",
@@ -176,6 +191,7 @@ def _regen_artifacts(tmp_path):
     _run_protoc(
         str(gen), proto_dir,
         [os.path.join(proto_dir, "kb", "v1", "kb_service.proto"),
+         os.path.join(proto_dir, "kb", "v1", "tenant_lifecycle.proto"),
          os.path.join(proto_dir, "common", "v1", "common.proto")],
     )
     _run_protoc(
@@ -199,6 +215,9 @@ def _regen_artifacts(tmp_path):
         "app/generated/kb/v1/kb_service_pb2.py": gen / "kb" / "v1" / "kb_service_pb2.py",
         "app/generated/kb/v1/kb_service_pb2.pyi": gen / "kb" / "v1" / "kb_service_pb2.pyi",
         "app/generated/kb/v1/kb_service_pb2_grpc.py": gen / "kb" / "v1" / "kb_service_pb2_grpc.py",
+        "app/generated/kb/v1/tenant_lifecycle_pb2.py": gen / "kb" / "v1" / "tenant_lifecycle_pb2.py",
+        "app/generated/kb/v1/tenant_lifecycle_pb2.pyi": gen / "kb" / "v1" / "tenant_lifecycle_pb2.pyi",
+        "app/generated/kb/v1/tenant_lifecycle_pb2_grpc.py": gen / "kb" / "v1" / "tenant_lifecycle_pb2_grpc.py",
         "app/generated/common/v1/common_pb2.py": gen / "common" / "v1" / "common_pb2.py",
         "app/generated/common/v1/common_pb2.pyi": gen / "common" / "v1" / "common_pb2.pyi",
         "app/generated/common/v1/common_pb2_grpc.py": gen / "common" / "v1" / "common_pb2_grpc.py",
@@ -229,7 +248,9 @@ def test_generated_artifacts_match_proto_source(tmp_path):
     for artifact in _GENERATED_ARTIFACTS:
         tracked_path = os.path.join(_SERVICE_ROOT, *artifact.split("/"))
         assert os.path.isfile(tracked_path), f"missing tracked artifact: {tracked_path}"
-        if _sha256(tracked_path) != _sha256(str(regen[artifact])):
+        if _generated_content_sha256(tracked_path) != _generated_content_sha256(
+            str(regen[artifact])
+        ):
             drifted.append(artifact)
 
     assert drifted == [], (
