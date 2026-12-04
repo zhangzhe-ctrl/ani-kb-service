@@ -79,6 +79,7 @@ import asyncpg
 from app.consumers import jetstream
 from app.consumers.runtime_endpoint import (
     RuntimeEndpointResolutionError,
+    resolve_inference_service_id,
     resolve_runtime_endpoint,
 )
 from app.core.config import settings
@@ -170,10 +171,10 @@ class RebuildConsumer:
         # rag-engine Embed 客户端，用于重建前的维度探测；None 时回落
         # env EMBEDDING_DIM。
         self._embedder = embedder
-        # Resolves (tenant_id, served_model_name) → runtime_endpoint so rebuild
-        # parses direct-connect to the tenant's inference service. Optional:
-        # when None (local/unit setups) endpoints stay empty, keeping the
-        # pre-resolver behavior. When configured, a resolution failure fails
+        # Resolves (inference_service_id, tenant_id) → runtime endpoint so
+        # rebuild parses direct-connect to the tenant's inference service.
+        # Optional: when None (local/unit setups) endpoints stay empty, keeping
+        # the pre-resolver behavior. When configured, a resolution failure fails
         # the rebuild operation (issue-004 rejects empty endpoints).
         self._inference_service_client = inference_service_client
         self._subscription = None
@@ -184,19 +185,19 @@ class RebuildConsumer:
         self._work_owner = f"kb-rebuild:{uuid.uuid4()}"
 
     async def _resolve_runtime_endpoint(
-        self, *, tenant_id: str, model: str
-    ) -> tuple[str, str]:
-        """Resolve (runtime endpoint, canonical served_model_name) for ``model``.
+        self, *, tenant_id: str, inference_service_id: str
+    ) -> Any | None:
+        """Resolve the runtime snapshot for one inference service version UUID.
 
-        Returns ("", "") when no client is configured or ``model`` is empty.
+        Returns ``None`` when no client is configured or the id is empty.
         Raises ``RuntimeEndpointResolutionError`` when the client is
-        configured but cannot resolve the model — the caller must fail the
+        configured but cannot resolve the id — the caller must fail the
         rebuild instead of parsing with an empty endpoint (ADR §二-R4-b).
         """
         return await resolve_runtime_endpoint(
             self._inference_service_client,
             tenant_id=tenant_id,
-            model=model,
+            inference_service_id=inference_service_id,
             component="rebuild_consumer",
         )
 
@@ -547,6 +548,8 @@ class RebuildConsumer:
                     )
                 return
             vector_store_id = str(kb_row.get("vector_store_id") or "")
+            # Legacy config names, only used when no resolver client is
+            # configured (local/unit setups keep the pre-existing behavior).
             embedding_model = str(kb_row.get("embedding_model") or "")
             generate_model = str(kb_row.get("default_inference_service") or "")
             chunk_size = kb_row.get("chunk_size")
@@ -566,26 +569,28 @@ class RebuildConsumer:
                     )
                 return
 
-            # Resolve the tenant's inference-service endpoints per model:
-            # embedding uses embedding_model, summary generation uses the KB's
-            # chat model. The canonical served_model_name replaces the config
-            # name for the OpenAI request body.
-            #
-            # ORDERING (critical): resolution must precede the destructive
-            # collection recreate below. A resolver failure after
-            # recreate_collection would leave the KB with an empty collection
-            # and no documents refilled — silent vector data loss.
-            #
-            # Embedding is on the required path: a resolver failure fails the
-            # whole rebuild (ADR §二-R4-b — #004 rejects empty endpoints with
-            # INVALID_ARGUMENT), leaving the KB status to the finally block.
-            # Chat is best-effort (summary only): its failure skips summaries.
+            # Resolve the inference service version UUIDs (payload v3 → KB
+            # column → legacy model name via kb_inference_service_mapping →
+            # env fallback → explicit failure). Missing mapping fails the
+            # rebuild instead of silently switching models.
             try:
-                embed_runtime_endpoint, resolved_embed_model = (
-                    await self._resolve_runtime_endpoint(
-                        tenant_id=tenant_id, model=embedding_model,
+                async with self._pool.acquire() as conn:
+                    embedding_service_id = await resolve_inference_service_id(
+                        conn,
+                        tenant_id=tenant_id,
+                        explicit_id=payload.get("embedding_service_id") or "",
+                        kb_row=kb_row,
+                        role="embedding",
+                        env_fallback=settings.kb_embedding_service_id,
                     )
-                )
+                    chat_service_id = await resolve_inference_service_id(
+                        conn,
+                        tenant_id=tenant_id,
+                        explicit_id=payload.get("chat_service_id") or "",
+                        kb_row=kb_row,
+                        role="chat",
+                        env_fallback=settings.kb_chat_service_id,
+                    )
             except RuntimeEndpointResolutionError as exc:
                 logger.error(
                     "rebuild_consumer: failing rebuild of kb %s: %s %s",
@@ -599,18 +604,60 @@ class RebuildConsumer:
                     )
                 return
 
+            # Resolve the tenant's inference-service endpoints per version:
+            # embedding for the write path, chat for document summaries. The
+            # canonical served_model_name replaces the config name for the
+            # OpenAI request body.
+            #
+            # ORDERING (critical): resolution must precede the destructive
+            # collection recreate below. A resolver failure after
+            # recreate_collection would leave the KB with an empty collection
+            # and no documents refilled — silent vector data loss.
+            #
+            # Embedding is on the required path: a resolver failure fails the
+            # whole rebuild (ADR §二-R4-b — #004 rejects empty endpoints with
+            # INVALID_ARGUMENT), leaving the KB status to the finally block.
+            # Chat is best-effort (summary only): its failure skips summaries.
             try:
-                generate_runtime_endpoint, resolved_generate_model = (
-                    await self._resolve_runtime_endpoint(
-                        tenant_id=tenant_id, model=generate_model,
-                    )
+                resolved_embed = await self._resolve_runtime_endpoint(
+                    tenant_id=tenant_id,
+                    inference_service_id=embedding_service_id,
                 )
+            except RuntimeEndpointResolutionError as exc:
+                logger.error(
+                    "rebuild_consumer: failing rebuild of kb %s: %s %s",
+                    kb_id, exc, corr_ctx,
+                )
+                if task_id:
+                    await self._complete(
+                        tenant_id, task_id, status="failed",
+                        result={"error": str(exc)}, failed_doc_ids=[],
+                    )
+                return
+            embed_runtime_endpoint = resolved_embed.base_url if resolved_embed else ""
+            resolved_embed_model = (
+                resolved_embed.served_model_name if resolved_embed
+                else embedding_model
+            )
+
+            generate_runtime_endpoint, resolved_generate_model = "", ""
+            try:
+                resolved_generate = await self._resolve_runtime_endpoint(
+                    tenant_id=tenant_id,
+                    inference_service_id=chat_service_id,
+                )
+                if resolved_generate is not None:
+                    generate_runtime_endpoint = resolved_generate.base_url
+                    resolved_generate_model = resolved_generate.served_model_name
             except RuntimeEndpointResolutionError as exc:
                 logger.warning(
                     "rebuild_consumer: skipping summaries for kb %s: %s %s",
                     kb_id, exc, corr_ctx,
                 )
-                generate_runtime_endpoint, resolved_generate_model = "", ""
+            if resolved_generate_model == "" and generate_runtime_endpoint == "":
+                # No resolver configured (local/unit setup): keep the legacy
+                # KB config name so the orchestrator behaves exactly as before.
+                resolved_generate_model = generate_model
 
             # 2b. D1 向量自管（issue-056）：rebuild 重建 collection — 先删后建，
             #     schema 维度随当前 embedding 模型探测（失败回落 env
@@ -646,14 +693,15 @@ class RebuildConsumer:
                     if self._embedder is not None:
                         _, dim = await self._embedder.embed(
                             texts=["dimension probe"],
-                            model=resolved_embed_model or embedding_model,
+                            model=resolved_embed_model,
                             runtime_endpoint=embed_runtime_endpoint,
                         )
                 except Exception as exc:  # noqa: BLE001 — 探测仅降级
                     logger.warning(
                         "rebuild_consumer: embedding dimension probe failed "
-                        "(kb=%s model=%s), falling back to KB_EMBEDDING_DIM=%s: %s",
-                        kb_id, embedding_model, settings.embedding_dim, exc,
+                        "(kb=%s service=%s), falling back to "
+                        "KB_EMBEDDING_DIM=%s: %s",
+                        kb_id, embedding_service_id, settings.embedding_dim, exc,
                     )
                 if dim <= 0:
                     dim = settings.embedding_dim
@@ -751,8 +799,8 @@ class RebuildConsumer:
                         file_type=str(doc_row.get("file_type") or ""),
                         chunk_size=int(chunk_size),
                         vector_store_id=vector_store_id,
-                        embedding_model=resolved_embed_model or embedding_model,
-                        generate_model=resolved_generate_model or generate_model,
+                        embedding_model=resolved_embed_model,
+                        generate_model=resolved_generate_model,
                         embed_runtime_endpoint=embed_runtime_endpoint,
                         generate_runtime_endpoint=generate_runtime_endpoint,
                         run_id=task_id,

@@ -338,7 +338,9 @@ async def lifespan(app: FastAPI):
                     InferenceServiceGRPCClient,
                 )
                 _inference_service_grpc = InferenceServiceGRPCClient(
-                    addr=settings.inference_service_grpc_addr
+                    addr=settings.inference_service_grpc_addr,
+                    tls_name=settings.inference_service_tls_name,
+                    cert_dir=settings.inference_mtls_cert_dir,
                 )
             orchestrator = ParseOrchestrator(
                 db_pool=_outbox_pool,
@@ -386,7 +388,9 @@ async def lifespan(app: FastAPI):
                         InferenceServiceGRPCClient,
                     )
                     _inference_service_grpc = InferenceServiceGRPCClient(
-                        addr=settings.inference_service_grpc_addr
+                        addr=settings.inference_service_grpc_addr,
+                        tls_name=settings.inference_service_tls_name,
+                        cert_dir=settings.inference_mtls_cert_dir,
                     )
                 rebuild_orchestrator = ParseOrchestrator(
                     db_pool=_outbox_pool,
@@ -483,7 +487,9 @@ async def lifespan(app: FastAPI):
         # dedicated inference-service client for the Query path. Its channel
         # is created lazily inside a Query RPC, binding it to the gRPC loop.
         _query_inference_service_grpc = InferenceServiceGRPCClient(
-            addr=settings.inference_service_grpc_addr
+            addr=settings.inference_service_grpc_addr,
+            tls_name=settings.inference_service_tls_name,
+            cert_dir=settings.inference_mtls_cert_dir,
         )
         _inference_service_client_factory = lambda: _query_inference_service_grpc
     except Exception:  # noqa: BLE001 — best-effort, service still starts
@@ -496,6 +502,9 @@ async def lifespan(app: FastAPI):
         rag_engine_grpc_client_factory=_rag_engine_grpc_client_factory,
         inference_service_client_factory=_inference_service_client_factory,
     )
+    # 启动自检：用配置的 embedding / chat 服务 UUID 各做一次真实解析探活，
+    # 失败只告警、不阻塞启动（多租户部署不配这两个变量属正常）。
+    _schedule_inference_selfcheck()
     print(f"kb-service gRPC server listening on :{settings.grpc_port}", flush=True)
     yield
     if _parse_consumer is not None:
@@ -688,11 +697,12 @@ async def _probe_dependencies() -> dict[str, Any]:
     # (Query falls back to DB-only, ADR §一-1.3), never gating.
     parsed_valkey = urllib.parse.urlsplit(settings.valkey_url)
     valkey_addr = f"{parsed_valkey.hostname or ''}:{parsed_valkey.port or 6379}"
-    valkey, rag_engine, milvus, rustfs = await asyncio.gather(
+    valkey, rag_engine, milvus, rustfs, inference_service = await asyncio.gather(
         _probe_tcp(valkey_addr),
         _probe_tcp(settings.rag_engine_grpc_addr),
         _probe_tcp(settings.milvus_addr),
         _probe_tcp(settings.rustfs_endpoint),
+        _probe_tcp(settings.inference_service_grpc_addr),
     )
     return {
         "nats": nats,
@@ -700,7 +710,79 @@ async def _probe_dependencies() -> dict[str, Any]:
         "rag_engine": rag_engine,
         "milvus": milvus,
         "rustfs": rustfs,
+        "inference_service": inference_service,
     }
+
+
+def _schedule_inference_selfcheck() -> None:
+    """Fire-and-forget startup probe of the configured inference service UUIDs.
+
+    用 ``KB_EMBEDDING_SERVICE_ID`` / ``KB_CHAT_SERVICE_ID`` 各做一次真实解析
+    探活（经 metadata 带自检租户）。失败仅告警，不阻塞启动；未配置 id 或
+    未配置自检租户时跳过并记录 info（多租户部署的正常状态）。
+    自检跑在 gRPC loop 上，避免与 Query 路径的客户端跨 loop。
+    """
+    service_ids = [
+        ("embedding", settings.kb_embedding_service_id),
+        ("chat", settings.kb_chat_service_id),
+    ]
+    service_ids = [(role, sid) for role, sid in service_ids if (sid or "").strip()]
+    if not service_ids:
+        logger.info(
+            "inference self-check skipped: KB_EMBEDDING_SERVICE_ID / "
+            "KB_CHAT_SERVICE_ID not configured"
+        )
+        return
+    tenant_id = (settings.kb_inference_selfcheck_tenant_id or "").strip()
+    if not tenant_id:
+        logger.info(
+            "inference self-check skipped: KB_INFERENCE_SELFCHECK_TENANT_ID "
+            "not configured (service ids present)"
+        )
+        return
+
+    async def _run() -> None:
+        for role, service_id in service_ids:
+            client = None
+            try:
+                from app.inference_service.client import (
+                    InferenceServiceGRPCClient,
+                )
+
+                client = InferenceServiceGRPCClient(
+                    addr=settings.inference_service_grpc_addr,
+                    tls_name=settings.inference_service_tls_name,
+                    cert_dir=settings.inference_mtls_cert_dir,
+                )
+                resolved = await client.resolve_endpoint(
+                    inference_service_id=service_id, tenant_id=tenant_id
+                )
+                logger.info(
+                    "inference self-check ok (%s): service=%s model=%s "
+                    "version=%s base_url=%s",
+                    role,
+                    service_id,
+                    resolved.served_model_name,
+                    resolved.model_version_id,
+                    resolved.base_url,
+                )
+            except Exception as exc:  # noqa: BLE001 — 自检失败仅告警
+                logger.warning(
+                    "inference self-check failed (%s, service=%s, tenant=%s): %s",
+                    role, service_id, tenant_id, exc,
+                )
+            finally:
+                if client is not None:
+                    try:
+                        await client.aclose()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    try:
+        loop = _grpc_server_module._grpc_loop
+        asyncio.run_coroutine_threadsafe(_run(), loop)
+    except Exception:  # noqa: BLE001 — 自检永不阻塞启动
+        logger.warning("inference self-check could not be scheduled", exc_info=True)
 
 
 async def _probe_tcp(addr: str, timeout: float = 0.3) -> dict[str, Any]:

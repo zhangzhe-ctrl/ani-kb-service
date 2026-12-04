@@ -130,7 +130,14 @@ message CreateKBRequest {
   int32  top_k           = 6;   // default 5
   float  score_threshold = 7;   // default 0.3
   string retrieval_mode  = 8;   // vector | hybrid(默认) | keyword
-  string default_inference_service = 9; // default inference model (served_model_name); empty = "default"
+  // Deprecated (one release): model-name based inference selection.
+  // Prefer default_chat_service_id / default_embedding_service_id.
+  string default_inference_service = 9 [deprecated = true];
+  // Default chat / embedding inference service version UUIDs (from the
+  // inference control plane). Empty = fall back to KB_CHAT_SERVICE_ID /
+  // KB_EMBEDDING_SERVICE_ID (single-tenant deployments only).
+  string default_chat_service_id      = 10;
+  string default_embedding_service_id = 11;
 }
 
 message GetKBRequest {
@@ -166,6 +173,9 @@ message UpdateKBRequest {
   string idempotency_key = 3;   // client-generated; replay-safe
   string name            = 4;   // empty = keep current name
   string description     = 5;   // empty = keep current description
+  // Inference service version UUIDs; empty = keep current value.
+  string default_chat_service_id      = 6;
+  string default_embedding_service_id = 7;
 }
 
 message GetDocumentUploadURLRequest {
@@ -241,8 +251,12 @@ message QueryRequest {
   string idempotency_key  = 5;   // prevents duplicate billing on retry
   int32  top_k            = 6;   // override KB default if nonzero
   float  score_threshold  = 7;   // override KB default if nonzero
-  string inference_service_name = 8; // which vLLM service to use; empty = KB default_inference_service, then "default"
+  string inference_service_name = 8 [deprecated = true]; // legacy model-name key; mapped server-side
   string retrieval_mode   = 9;   // override KB retrieval mode; empty = use KB
+  // Inference service version UUIDs (preferred). Resolution order: request
+  // field → legacy request field (mapped) → KB column → legacy KB column.
+  string chat_service_id      = 10;
+  string embedding_service_id = 11;
 }
 
 message QueryResponse {
@@ -271,8 +285,11 @@ message RetrieveRequest {
   string idempotency_key  = 5;   // prevents duplicate billing on retry
   int32  top_k            = 6;   // override KB default if nonzero
   float  score_threshold  = 7;   // override KB default if nonzero
-  string inference_service_name = 8; // which vLLM service to use; empty = KB default_inference_service, then "default"
+  string inference_service_name = 8 [deprecated = true]; // legacy model-name key; mapped server-side
   string retrieval_mode   = 9;   // override KB retrieval mode; empty = use KB
+  // Inference service version UUIDs (preferred); same resolution order as Query.
+  string chat_service_id      = 10;
+  string embedding_service_id = 11;
 }
 
 // RetrieveEvent is a server-streaming oneof: token* → sources → done (or error).
@@ -324,7 +341,9 @@ message KnowledgeBase {
   int32  doc_count       = 10;
   google.protobuf.Timestamp created_at = 11;
   google.protobuf.Timestamp updated_at = 12;
-  string default_inference_service = 14; // default inference model (served_model_name); empty = "default"
+  string default_inference_service = 14 [deprecated = true]; // legacy model-name key; mapped server-side
+  string default_chat_service_id      = 15; // chat inference service version UUID
+  string default_embedding_service_id = 16; // embedding inference service version UUID
 }
 
 message KBDocument {

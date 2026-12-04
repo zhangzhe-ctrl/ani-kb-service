@@ -12,6 +12,7 @@ governance 通过环境变量 `KB_SERVICE_GRPC_ADDR` 连接 `kb-service.<namespa
 | [`kb.yaml.template`](kb.yaml.template) | 主清单模板，包含两个 ConfigMap、两个 ClusterIP Service 和两个单副本 Deployment。填写后应用这一个文件 |
 | [`kb-networkpolicy.yaml.template`](kb-networkpolicy.yaml.template) | **S3-KB-CONTROL 强制前提**：kb-service 入站 NetworkPolicy（gRPC 50053 只允许 `ani-system` 的 governance Pod；HTTP 8002 只允许 `ani-system`）。必须与主清单一起应用并验证 |
 | [`secrets.yaml.template`](secrets.yaml.template) | 敏感凭据 Secret 模板（PG 连接串、Milvus/RustFS 凭据、带凭据的 NATS/Valkey URL、embedding/LLM API key） |
+| [`UPGRADE.md`](UPGRADE.md) | 推理服务契约迁移（模型名 → 版本 UUID）的升级、回填与回滚步骤 |
 
 ## 1. 准备外部依赖（全新环境）
 
@@ -24,7 +25,7 @@ governance 通过环境变量 `KB_SERVICE_GRPC_ADDR` 连接 `kb-service.<namespa
 | RustFS（S3 兼容） | 预签名地址前缀需与 HTTPS 证书 SAN 匹配；bucket 按需创建（模板默认 `ani-kb-docs`）。需在部署命名空间创建 `ani-root-ca` Secret（键 `ca.crt`），主清单将其挂载到 `/etc/ani-ca` 并以 `SSL_CERT_FILE` 指向——kb-service 与 rag-engine 都经该 CA 访问 RustFS HTTPS（rag-engine 的 Parse 会直接下载预签名 URL）。当前部署形态出站 HTTPS 仅 RustFS，bundle 只需包含 RustFS 签发 CA；`SSL_CERT_FILE` 会替换进程默认信任链，未来若接入公网 HTTPS 端点需将公共根证书并入同一 bundle |
 | NATS | JetStream 可达（默认 `4222`），subject `ani.tasks.kb.parse.v2` 由消费端自动使用。带鉴权时凭据写入 URL 并放 Secret |
 | Valkey | 可选。不可用时 Query 降级 DB-only，不阻塞启动与就绪 |
-| 推理服务（inference-service） | 需暴露 InferenceEndpointResolver gRPC API（模板占位 `__KB_RESOLVER_ADDR__`）。KB 用它把模型名解析为运行时端点；开发/联调环境可用同 API 的 stub 顶替 |
+| 推理服务（inference-service） | 需暴露 `inference.v1.InferenceServiceManager/ResolveInternalEndpoint`（模板占位 `__KB_INFERENCE_GRPC_ADDR__`），按 `inference_service_id`（版本 UUID）解析该租户运行地址；mTLS 客户端证书来自命名空间内 `ani-kb-inference-tls` Secret（键 `ca.crt` / `tls.crt` / `tls.key`）。从旧版（按模型名解析）升级见 [`UPGRADE.md`](UPGRADE.md) |
 | NetworkPolicy 执行 CNI | 集群 CNI 必须实际执行 `networking.k8s.io/v1` NetworkPolicy。仅创建对象而 CNI 不执行时，任何 Pod 都可伪造 lifecycle metadata 调用；该环境不得启用 KB lifecycle |
 
 embedding 模型说明：`KB_EMBEDDING_MODEL` **不是部署必填项**——服务启动不依赖它。它是 CreateKB 未在请求体显式指定模型时的缺省回落值，两者皆空时 CreateKB 返回 INVALID_ARGUMENT。若所有 CreateKB 请求都显式携带模型名，该配置可留空。模型名经推理服务 resolver 解析为运行时端点，统一填推理服务可解析的 `served_model_name`（全名前缀格式如 `BAAI/bge-m3` 仅适用于 SiliconFlow 类直连端点；当前部署形态不支持公网 HTTPS 推理端点，不适用）。
@@ -72,13 +73,14 @@ cp deploy/kubernetes/kb.yaml.template .work/deploy/kb.yaml
 1. 将 `__KB_IMAGE__`、`__RAG_IMAGE__` 替换为现场镜像（`make image` 本地构建约定 `harbor.ani.internal/ani/kb-service:<version>`，推送目标仓库以现场为准）。
 2. 私有仓库时取消 `imagePullSecrets` 注释并填写拉取 Secret 名称。
 3. 将 `__KB_RAG_ENGINE_ADDR__` 替换为 rag-engine 集群内地址，如 `rag-engine.ani-platform.svc.cluster.local:50052`（与实际命名空间一致）。
-4. 将 `__KB_RESOLVER_ADDR__` 替换为推理服务 resolver 地址（格式 `<host>:<port>`，按平台推理服务实际暴露填写）。
-5. 将 `__KB_MILVUS_ADDR__` 替换为 Milvus 地址（格式 `<host>:19530`）。
-6. 按第 1 节语义决定是否填写 `__KB_EMBEDDING_MODEL__` / `__RAG_EMBEDDING_MODEL__`（后者仅作请求未携带模型名时的兜底，一般与前者一致）。
-7. 命名空间不是 `ani-platform` 时，替换所有资源的 `namespace:` 字段，并同步 RustFS 预签名地址（`RUSTFS_ENDPOINT` / `RUSTFS_PUBLIC_ENDPOINT`）与证书 SAN。
-8. S3-KB-CONTROL 启用前：`KB_TENANT_SCOPE_KEY` 必须与 Gov `close-owners.json` 中 `owner_service="kb"` 行的 `scope_key` 一致（预检、Fence、Drain、Dispose 均核对该值）。PURGE 还需按现场历史签发上限和实测 PUT 时长填写 `KB_UPLOAD_CLOSE_LEGACY_MAX_TTL_SECONDS` / `KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_SECONDS` 并将 `KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_VERIFIED` 置 `true`；未验证时保持默认 `0/0/false`，预检会返回 `UPLOADS_NOT_QUIESCED` 而不是先关户。
-9. 复制 NetworkPolicy 模板并核对：`cp deploy/kubernetes/kb-networkpolicy.yaml.template .work/deploy/kb-networkpolicy.yaml`。将 `metadata.namespace`、`spec.podSelector.matchLabels.app` 与主清单中的 kb-service Namespace/Pod label 对齐；确认 `ani-system` 命名空间带 `kubernetes.io/metadata.name` 标签（Kubernetes 1.21+ 自动添加），并确认 governance Pod 实际带 `app.kubernetes.io/name=ani-governance`（当前 Chart 的 selector label）。现场若使用不同 governance label，必须先改策略，不能直接启用 lifecycle。
-10. S3-KB-DATA 处置（`DisposeTenantKB`）按原 KB 行、KB_CREATE 目标和 RustFS `{kb_id}/` 前缀逐项清理。RustFS bucket 应保持未启用 versioning：当前适配器无法清除 noncurrent 版本/delete marker，启用或暂停 versioning 时预检返回 `OBJECT_VERSION_RETIREMENT_UNSUPPORTED`，Dispose 保持 BLOCKED 并保留源数据；不要把一次当前版本删除当作完整清理。历史 KB 缺 `vector_store_id` 时，只用原 KB ID + 当前已核 Milvus 后端 + `kb_{kb_id去连字符}` 定向确认；无法确认时保持 `ORIGINAL_TARGET_UNKNOWN`，不按空库继续。
+4. 将 `__KB_INFERENCE_GRPC_ADDR__` 替换为推理服务控制面地址（格式 `<host>:<port>`），并把 `__KB_INFERENCE_TLS_NAME__` 填为服务端证书 DNS SAN。
+5. 单租户部署填写 `__KB_EMBEDDING_SERVICE_ID__` / `__KB_CHAT_SERVICE_ID__`（版本 UUID）作为兜底；多租户部署两者留空，由请求或 KB 行携带。需要启动自检时填 `__KB_SELFCHECK_TENANT_ID__`，否则留空。
+6. 将 `__KB_MILVUS_ADDR__` 替换为 Milvus 地址（格式 `<host>:19530`）。
+7. 按第 1 节语义决定是否填写 `__KB_EMBEDDING_MODEL__` / `__RAG_EMBEDDING_MODEL__`（后者仅作请求未携带模型名时的兜底，一般与前者一致）。
+8. 命名空间不是 `ani-platform` 时，替换所有资源的 `namespace:` 字段，并同步 RustFS 预签名地址（`RUSTFS_ENDPOINT` / `RUSTFS_PUBLIC_ENDPOINT`）与证书 SAN。
+9. S3-KB-CONTROL 启用前：`KB_TENANT_SCOPE_KEY` 必须与 Gov `close-owners.json` 中 `owner_service="kb"` 行的 `scope_key` 一致（预检、Fence、Drain、Dispose 均核对该值）。PURGE 还需按现场历史签发上限和实测 PUT 时长填写 `KB_UPLOAD_CLOSE_LEGACY_MAX_TTL_SECONDS` / `KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_SECONDS` 并将 `KB_UPLOAD_CLOSE_MAX_REQUEST_DURATION_VERIFIED` 置 `true`；未验证时保持默认 `0/0/false`，预检会返回 `UPLOADS_NOT_QUIESCED` 而不是先关户。
+10. 复制 NetworkPolicy 模板并核对：`cp deploy/kubernetes/kb-networkpolicy.yaml.template .work/deploy/kb-networkpolicy.yaml`。将 `metadata.namespace`、`spec.podSelector.matchLabels.app` 与主清单中的 kb-service Namespace/Pod label 对齐；确认 `ani-system` 命名空间带 `kubernetes.io/metadata.name` 标签（Kubernetes 1.21+ 自动添加），并确认 governance Pod 实际带 `app.kubernetes.io/name=ani-governance`（当前 Chart 的 selector label）。现场若使用不同 governance label，必须先改策略，不能直接启用 lifecycle。
+11. S3-KB-DATA 处置（`DisposeTenantKB`）按原 KB 行、KB_CREATE 目标和 RustFS `{kb_id}/` 前缀逐项清理。RustFS bucket 应保持未启用 versioning：当前适配器无法清除 noncurrent 版本/delete marker，启用或暂停 versioning 时预检返回 `OBJECT_VERSION_RETIREMENT_UNSUPPORTED`，Dispose 保持 BLOCKED 并保留源数据；不要把一次当前版本删除当作完整清理。历史 KB 缺 `vector_store_id` 时，只用原 KB ID + 当前已核 Milvus 后端 + `kb_{kb_id去连字符}` 定向确认；无法确认时保持 `ORIGINAL_TARGET_UNKNOWN`，不按空库继续。
 
 ## 4. 应用并检查
 
@@ -155,15 +157,15 @@ kubectl --context "$KB_CONTEXT" -n <tenant-namespace> run kb-policy-deny-http --
 
 ## 附：开发集群参考对照（仅辅助验证本文档，非目标环境）
 
-下表来自 10.10.1.66 开发集群实查，用于核对本文档流程是否可走通；其中的命名空间（`ani-kb-lab`）、stub 地址、镜像 tag 等均为该环境特有，不要照抄到全新环境。
+下表来自 10.10.1.66 开发集群实查，用于核对本文档流程是否可走通；其中的命名空间（`ani-kb-lab`）、镜像 tag 等均为该环境特有，不要照抄到全新环境。
 
 | 本文档条目 | 10.10.1.66 实际值 |
 | --- | --- |
-| 部署命名空间 | `ani-kb-lab`（服务名 `kb-service` / `rag-engine`，另有 `p4-embed`、`p4-resolver-stub` 两个测试桩） |
+| 部署命名空间 | `ani-kb-lab`（服务名 `kb-service` / `rag-engine`，另有 `p4-embed` 测试桩） |
 | PostgreSQL | `postgresql.ani-platform.svc.cluster.local:5432`，库按环境区分（`kb_lab` / `kb_p4test`） |
 | Milvus | `ani-milvus.ani-platform.svc.cluster.local:19530` |
 | RustFS | `ani-rustfs-svc.ani-platform:9000`，CA 来自命名空间已有 `ani-root-ca` Secret |
 | NATS | `nats.ani-platform.svc.cluster.local:4222`（带用户名/密码） |
 | Valkey | `valkey.ani-platform.svc.cluster.local:6379`（带密码） |
-| resolver | 无正式推理服务，由 `p4-resolver-stub.ani-kb-lab.svc.cluster.local:9104` 顶替 |
+| resolver | 该环境尚未接入正式推理服务：需按 UPGRADE.md 配置 `INFERENCE_SERVICE_GRPC_ADDR` 指向实现 `inference.v1` 的服务，原先的 `p4-resolver-stub` 已随旧契约移除 |
 | 镜像 | 集群内 Harbor `10.10.1.66:30003/ani-gpu-platform/...`，日期式 tag（如 `kb-20261126c`），拉取 Secret `p4-harbor-pull` |

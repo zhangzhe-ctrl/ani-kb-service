@@ -125,6 +125,19 @@ class _FakeVectorStore:
         self.calls.append(("delete", kwargs))
 
 
+class _FakeRagEngineGrpc:
+    """rag-engine gRPC fake: the CreateKB dimension probe needs a
+    deterministic embedding dimension (probe failure = create failure)."""
+
+    def __init__(self, dimension=1024):
+        self._dimension = dimension
+        self.embed_calls: list[dict] = []
+
+    async def embed(self, **kwargs):
+        self.embed_calls.append(kwargs)
+        return ([[0.0] * self._dimension], self._dimension)
+
+
 # ── gRPC server fixtures ──────────────────────────────────────────────────────
 
 
@@ -404,6 +417,7 @@ def test_create_kb_poison_key_self_heals():
     servicer = KBServiceServicer(
         pool=_SingleConnPool(),
         vector_store=_FakeVectorStore(),
+        rag_engine_grpc_client_factory=lambda: _FakeRagEngineGrpc(),
     )
     req = kb_pb.CreateKBRequest(
         tenant_id=TENANT_ID, name="kb-poison", embedding_model="bge-m3"
@@ -513,7 +527,8 @@ def test_create_kb_replay_of_deleted_kb_recreates():
 
     vs = _FakeVectorStore()
     servicer = KBServiceServicer(
-        pool=_SharedPool(), vector_store=vs
+        pool=_SharedPool(), vector_store=vs,
+        rag_engine_grpc_client_factory=lambda: _FakeRagEngineGrpc(),
     )
     req = kb_pb.CreateKBRequest(
         tenant_id=TENANT_ID, name="kb-replay", embedding_model="bge-m3"
@@ -748,4 +763,235 @@ def test_delete_kb_cleans_create_replay_records():
         c[0] == "drop_collection"
         and c[1]["name"] == "77777777-7777-7777-7777-777777777777"
         for c in vs.calls
+    )
+
+
+# ── CreateKB: explicit inference service UUIDs + KB_CREATE lifecycle ─────────
+
+CHAT_SERVICE_ID = "aaaaaaaa-0000-0000-0000-00000000c4a7"
+EMBEDDING_SERVICE_ID = "aaaaaaaa-0000-0000-0000-00000000e3d0"
+
+
+class _CreateLifecycleConn:
+    """Minimal conn for the CreateKB acceptance/lifecycle flow.
+
+    The tenant-lifecycle repository functions are replaced by the autouse
+    stub in conftest.py; this conn covers the remaining KB/operation/audit
+    SQL and records the INSERT knowledge_bases bind values."""
+
+    def __init__(self):
+        self.kb_inserts: list[tuple] = []
+        self.executes: list[tuple] = []
+
+    def transaction(self):
+        @asynccontextmanager
+        async def _tx():
+            yield self
+
+        return _tx()
+
+    async def execute(self, sql, *args):
+        self.executes.append((sql, args))
+        return "UPDATE 1"
+
+    async def fetchrow(self, sql, *args):
+        if "INSERT INTO knowledge_bases" in sql:
+            self.kb_inserts.append(args)
+            return {
+                "id": uuid.uuid4(),
+                "tenant_id": uuid.UUID(TENANT_ID),
+                "name": args[1],
+                "description": args[2],
+                "embedding_model": args[3],
+                "chunk_size": args[4],
+                "top_k": args[5],
+                "score_threshold": args[6],
+                "retrieval_mode": args[7],
+                "default_inference_service": args[8],
+                "default_chat_service_id": args[9],
+                "default_embedding_service_id": args[10],
+                "status": "active",
+                "doc_count": 0,
+            }
+        if "FROM kb_operations" in sql and "idempotency_key" in sql:
+            return None
+        if "INSERT INTO kb_audit_log" in sql:
+            return {"id": uuid.uuid4()}
+        if "INSERT INTO kb_operations" in sql:
+            return {"id": uuid.uuid4(), "status": "pending"}
+        return None
+
+    async def fetch(self, sql, *args):
+        return []
+
+    async def fetchval(self, sql, *args):
+        return None
+
+
+class _CreateLifecyclePool:
+    def __init__(self, conn):
+        self._conn = conn
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self._conn
+
+
+def test_create_kb_explicit_service_ids_persist_and_complete_kb_create(
+    monkeypatch,
+):
+    """Explicit chat/embedding UUIDs must be stored on the KB row while the
+    original KB_CREATE work still registers and completes."""
+    from app.repositories import tenant_lifecycle as lifecycle_repo
+
+    completed: list[str] = []
+    original_mark = lifecycle_repo.mark_kb_create_metadata_recorded_in_tx
+
+    async def mark(conn, *, work_id, owner_id, epoch):
+        completed.append(work_id)
+        return await original_mark(
+            conn, work_id=work_id, owner_id=owner_id, epoch=epoch
+        )
+
+    monkeypatch.setattr(
+        lifecycle_repo, "mark_kb_create_metadata_recorded_in_tx", mark
+    )
+
+    conn = _CreateLifecycleConn()
+    vs = _FakeVectorStore()
+    servicer = KBServiceServicer(
+        pool=_CreateLifecyclePool(conn),
+        vector_store=vs,
+        rag_engine_grpc_client_factory=lambda: _FakeRagEngineGrpc(),
+    )
+    req = kb_pb.CreateKBRequest(
+        tenant_id=TENANT_ID,
+        name="kb-uuid",
+        embedding_model="bge-m3",
+        default_chat_service_id=CHAT_SERVICE_ID,
+        default_embedding_service_id=EMBEDDING_SERVICE_ID,
+    )
+
+    import asyncio
+
+    result = asyncio.new_event_loop().run_until_complete(
+        servicer._create_kb(req, _StubContext())
+    )
+
+    assert result.default_chat_service_id == CHAT_SERVICE_ID
+    assert result.default_embedding_service_id == EMBEDDING_SERVICE_ID
+    assert len(conn.kb_inserts) == 1
+    insert_args = conn.kb_inserts[0]
+    assert insert_args[9] == CHAT_SERVICE_ID
+    assert insert_args[10] == EMBEDDING_SERVICE_ID
+    # KB_CREATE work reached its terminal metadata-recorded state.
+    assert len(completed) == 1
+    assert any(
+        c[0] == "create_collection"
+        and c[1]["name"] == _vector_store_name(str(result.id))
+        for c in vs.calls
+    )
+
+
+def test_create_kb_probe_failure_closes_kb_create_work_and_operation(
+    monkeypatch,
+):
+    """A dimension-probe failure must fail the original operation and close
+    the KB_CREATE work (never leave open work for Drain)."""
+    from app.repositories import tenant_lifecycle as lifecycle_repo
+
+    finished: list[dict] = []
+    original_finish = lifecycle_repo.finish_tenant_work_in_tx
+
+    async def finish(conn, *, work_id, owner_id, epoch, result=None):
+        finished.append(
+            {
+                "work_id": work_id,
+                "owner_id": owner_id,
+                "epoch": epoch,
+                "result": result,
+            }
+        )
+        return await original_finish(
+            conn, work_id=work_id, owner_id=owner_id, epoch=epoch, result=result
+        )
+
+    monkeypatch.setattr(
+        lifecycle_repo, "finish_tenant_work_in_tx", finish
+    )
+
+    class _FailingRagEngine:
+        async def embed(self, **kwargs):
+            raise RuntimeError("probe backend down")
+
+    conn = _CreateLifecycleConn()
+    vs = _FakeVectorStore()
+    servicer = KBServiceServicer(
+        pool=_CreateLifecyclePool(conn),
+        vector_store=vs,
+        rag_engine_grpc_client_factory=lambda: _FailingRagEngine(),
+    )
+    req = kb_pb.CreateKBRequest(
+        tenant_id=TENANT_ID,
+        name="kb-probe-fail",
+        embedding_model="bge-m3",
+        default_chat_service_id=CHAT_SERVICE_ID,
+        default_embedding_service_id=EMBEDDING_SERVICE_ID,
+    )
+
+    import asyncio
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        asyncio.new_event_loop().run_until_complete(
+            servicer._create_kb(req, _StubContext())
+        )
+
+    assert len(finished) == 1
+    assert finished[0]["result"]["status"] == "failed"
+    sqls = [sql for sql, _args in conn.executes]
+    assert any("UPDATE kb_operations" in sql for sql in sqls)
+    assert any(
+        "UPDATE knowledge_bases" in sql and "status = 'deleted'" in sql
+        for sql in sqls
+    )
+    assert not any(c[0] == "create_collection" for c in vs.calls)
+
+
+def test_kb_create_fingerprint_includes_inference_service_ids():
+    """Two creates differing only in the new chat/embedding UUIDs must not
+    share a KB_CREATE request fingerprint."""
+    from app.api.grpc_server import _kb_create_request_fingerprint
+
+    other_chat = "bbbbbbbb-0000-0000-0000-00000000c4a8"
+    other_embedding = "bbbbbbbb-0000-0000-0000-00000000e3d1"
+    request = kb_pb.CreateKBRequest(
+        tenant_id=TENANT_ID, name="kb-fp", embedding_model="bge-m3"
+    )
+    base = _kb_create_request_fingerprint(
+        TENANT_ID,
+        request,
+        "bge-m3",
+        CHAT_SERVICE_ID,
+        EMBEDDING_SERVICE_ID,
+    )
+    assert base == _kb_create_request_fingerprint(
+        TENANT_ID,
+        request,
+        "bge-m3",
+        CHAT_SERVICE_ID,
+        EMBEDDING_SERVICE_ID,
+    )
+    assert base != _kb_create_request_fingerprint(
+        TENANT_ID,
+        request,
+        "bge-m3",
+        other_chat,
+        EMBEDDING_SERVICE_ID,
+    )
+    assert base != _kb_create_request_fingerprint(
+        TENANT_ID,
+        request,
+        "bge-m3",
+        CHAT_SERVICE_ID,
+        other_embedding,
     )

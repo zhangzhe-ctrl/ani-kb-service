@@ -92,12 +92,16 @@ class _UpdateKBMockConn:
         raise_exc=None,
         insert_raise_exc=None,
         poison_task=None,
+        before_row=None,
+        mapping_result=None,
     ):
         self.update_result = update_result
         self.existing_task = existing_task
         self.raise_exc = raise_exc
         self.insert_raise_exc = insert_raise_exc
         self.poison_task = poison_task
+        self.before_row = before_row
+        self.mapping_result = mapping_result
         self._find_calls = 0
         self.events: list[tuple] = []
 
@@ -112,6 +116,7 @@ class _UpdateKBMockConn:
         return _tx()
 
     async def execute(self, sql, *args):
+        self.events.append(("execute", sql, args))
         # complete_operation UPDATE
         if "UPDATE kb_operations" in sql:
             self.events.append(("complete_operation", args))
@@ -150,12 +155,23 @@ class _UpdateKBMockConn:
         if "INSERT INTO kb_audit_log" in sql:
             self.events.append(("insert_audit", args))
             return {"id": uuid.uuid4()}
+        # rebuild outbox event (paired-rebuild path)
+        if "INSERT INTO kb_outbox_events" in sql:
+            self.events.append(("insert_outbox", args))
+            return {"id": 1}
+        # KB gate read (before_row for the embedding-change detection)
+        if "FROM knowledge_bases" in sql:
+            self.events.append(("get_kb", sql, args))
+            return self.before_row
         return None
 
     async def fetch(self, sql, *args):
         return []
 
     async def fetchval(self, sql, *args):
+        # legacy model-name → service UUID mapping lookup
+        if "FROM kb_inference_service_mapping" in sql:
+            return self.mapping_result
         return 0
 
 
@@ -429,6 +445,253 @@ def test_update_kb_partial_update_only_description():
     args = events["update_kb"][2]
     assert args[1] == ""
     assert args[2] == "only desc"
+
+
+# ── embedding service change pairs a full-KB rebuild ──────────────────────────
+
+EMBED_OLD = "aaaaaaaa-0000-0000-0000-00000000e3d0"
+EMBED_NEW = "aaaaaaaa-0000-0000-0000-00000000e4d0"
+CHAT_NEW = "aaaaaaaa-0000-0000-0000-00000000c4a7"
+
+
+def _transition_calls(conn):
+    return [
+        (e[1], e[2]) for e in conn.events
+        if e[0] == "execute" and len(e) == 3
+        and "UPDATE knowledge_bases" in e[1] and "status = $2" in e[1]
+    ]
+
+
+def _update_count(conn):
+    return len([
+        e for e in conn.events
+        if e[0] == "execute" and "UPDATE knowledge_bases" in e[1]
+        and "SET name" in e[1]
+    ])
+
+
+def test_update_kb_embedding_service_change_rejected():
+    """Changing default_embedding_service_id to a different UUID is rejected.
+
+    The vector index is built with the KB's current embedding model; switching
+    services requires a full rebuild with the new model, which is not delivered
+    yet (the rebuild consumer is off by default, so the event would strand the
+    KB in `rebuilding` forever). The request must fail as FAILED_PRECONDITION
+    and leave the stored configuration untouched.
+    """
+    idem = str(uuid.uuid4())
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_embedding_service_id=EMBED_NEW),
+        before_row=_kb_row(default_embedding_service_id=EMBED_OLD),
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        _run(servicer._update_kb(
+            _req(idempotency_key=idem, default_embedding_service_id=EMBED_NEW), ctx
+        ))
+
+    assert ctx.aborted[0] == grpc.StatusCode.FAILED_PRECONDITION
+    assert "embedding inference service" in ctx.aborted[1]
+    # Rejected before the UPDATE: nothing was written, no rebuild was queued.
+    assert _update_count(conn) == 0
+    assert _transition_calls(conn) == []
+    assert "insert_outbox" not in [e[0] for e in conn.events]
+    assert [e[1] for e in conn.events
+            if e[0] == "insert_kb_operations" and e[1][2] == "kb.rebuild"] == []
+
+
+def test_update_kb_same_embedding_service_accepted():
+    """Passing the currently-stored embedding service UUID is a no-change and
+    proceeds normally (no rejection, no rebuild)."""
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_embedding_service_id=EMBED_OLD),
+        before_row=_kb_row(default_embedding_service_id=EMBED_OLD),
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    _run(servicer._update_kb(
+        _req(default_embedding_service_id=EMBED_OLD), ctx
+    ))
+
+    assert ctx.aborted is None
+    assert _transition_calls(conn) == []
+    kinds = [e[0] for e in conn.events]
+    assert "insert_outbox" not in kinds
+    assert [e[1] for e in conn.events
+            if e[0] == "insert_kb_operations" and e[1][2] == "kb.rebuild"] == []
+
+
+def test_update_kb_embedding_omitted_accepted():
+    """Omitting default_embedding_service_id keeps the current value and is
+    never rejected (clients that don't manage inference services stay valid)."""
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_embedding_service_id=EMBED_OLD),
+        before_row=_kb_row(default_embedding_service_id=EMBED_OLD),
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    _run(servicer._update_kb(_req(name="renamed"), ctx))
+
+    assert ctx.aborted is None
+    assert _transition_calls(conn) == []
+    assert "insert_outbox" not in [e[0] for e in conn.events]
+
+
+def test_update_kb_chat_service_change_no_rebuild():
+    """The chat service is freely swappable — it never touches the vectors, so
+    it is neither rejected nor paired with a rebuild."""
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_chat_service_id=CHAT_NEW),
+        before_row=_kb_row(default_chat_service_id=EMBED_OLD),
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    _run(servicer._update_kb(_req(default_chat_service_id=CHAT_NEW), ctx))
+
+    assert ctx.aborted is None
+    assert _transition_calls(conn) == []
+    assert "insert_outbox" not in [e[0] for e in conn.events]
+
+
+def test_update_kb_legacy_mode_same_mapped_id_accepted():
+    """Legacy-mode KB (new column unset): the effective embedding model is the
+    legacy column resolved through the mapping table. Setting the UUID the
+    legacy model already maps to is not a model change → accepted."""
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_embedding_service_id=EMBED_NEW),
+        before_row=_kb_row(default_embedding_service_id=None,
+                           embedding_model="bge-m3"),
+        mapping_result=EMBED_NEW,
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    _run(servicer._update_kb(
+        _req(default_embedding_service_id=EMBED_NEW), ctx
+    ))
+
+    assert ctx.aborted is None
+    assert _transition_calls(conn) == []
+    assert "insert_outbox" not in [e[0] for e in conn.events]
+
+
+def test_update_kb_env_fallback_embedding_id_accepted(monkeypatch):
+    """Single-tenant deployments may resolve the embedding service from
+    KB_EMBEDDING_SERVICE_ID (last level of _select_inference_service_id). A KB
+    with neither the new column nor a legacy mapping must compare against that
+    value — passing it is a no-change."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "kb_embedding_service_id", EMBED_OLD)
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_embedding_service_id=EMBED_OLD),
+        before_row=_kb_row(default_embedding_service_id=None,
+                           embedding_model=None),
+        mapping_result=None,
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    _run(servicer._update_kb(
+        _req(default_embedding_service_id=EMBED_OLD), ctx
+    ))
+
+    assert ctx.aborted is None
+    assert _transition_calls(conn) == []
+    assert "insert_outbox" not in [e[0] for e in conn.events]
+
+
+def test_update_kb_env_fallback_different_embedding_id_rejected(monkeypatch):
+    """Same env-fallback KB: a different UUID would swap the model the read
+    path actually uses, so it must be rejected too (otherwise the guard is
+    trivially bypassed)."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "kb_embedding_service_id", EMBED_OLD)
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_embedding_service_id=EMBED_NEW),
+        before_row=_kb_row(default_embedding_service_id=None,
+                           embedding_model=None),
+        mapping_result=None,
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        _run(servicer._update_kb(
+            _req(default_embedding_service_id=EMBED_NEW), ctx
+        ))
+
+    assert ctx.aborted[0] == grpc.StatusCode.FAILED_PRECONDITION
+    assert _update_count(conn) == 0
+    assert _transition_calls(conn) == []
+
+
+def test_update_kb_missing_kb_with_embedding_id_returns_not_found():
+    """A missing / cross-tenant KB (before_row None) must surface NOT_FOUND,
+    not AttributeError → UNKNOWN, even when the request carries an embedding
+    UUID."""
+    conn = _UpdateKBMockConn(
+        update_result=None,
+        before_row=None,
+        mapping_result=None,
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    with pytest.raises(RuntimeError, match="NOT_FOUND"):
+        _run(servicer._update_kb(
+            _req(default_embedding_service_id=EMBED_NEW), ctx
+        ))
+
+    assert ctx.aborted[0] == grpc.StatusCode.NOT_FOUND
+
+
+def test_update_kb_malformed_embedding_id_invalid_argument():
+    """A non-UUID default_embedding_service_id is rejected as
+    INVALID_ARGUMENT before any write, instead of reaching the DB."""
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_embedding_service_id=EMBED_OLD),
+        before_row=_kb_row(default_embedding_service_id=EMBED_OLD),
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    with pytest.raises(RuntimeError, match="INVALID_ARGUMENT"):
+        _run(servicer._update_kb(
+            _req(default_embedding_service_id="bge-m3"), ctx
+        ))
+
+    assert ctx.aborted[0] == grpc.StatusCode.INVALID_ARGUMENT
+    assert _update_count(conn) == 0
+
+
+def test_update_kb_legacy_mode_different_mapped_id_rejected():
+    """Legacy-mode KB whose legacy model maps to a different service UUID: the
+    request would swap the effective embedding model → rejected."""
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_embedding_service_id=EMBED_NEW),
+        before_row=_kb_row(default_embedding_service_id=None,
+                           embedding_model="bge-m3"),
+        mapping_result=EMBED_OLD,
+    )
+    servicer = _make_servicer(conn)
+    ctx = _FakeContext()
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        _run(servicer._update_kb(
+            _req(default_embedding_service_id=EMBED_NEW), ctx
+        ))
+
+    assert ctx.aborted[0] == grpc.StatusCode.FAILED_PRECONDITION
+    assert _update_count(conn) == 0
+    assert _transition_calls(conn) == []
+    assert "insert_outbox" not in [e[0] for e in conn.events]
 
 
 # ── validation ─────────────────────────────────────────────────────────────────

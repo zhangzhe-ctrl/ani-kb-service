@@ -614,9 +614,9 @@ def _service(vector_store, object_store):
 # ── migration surface ───────────────────────────────────────────────────────
 
 
-def test_migration_016_declares_disposal_journal():
+def test_migration_017_declares_disposal_journal():
     migration = os.path.join(
-        _SERVICE_ROOT, "migrations", "016_kb_disposal_items.sql"
+        _SERVICE_ROOT, "migrations", "017_kb_disposal_items.sql"
     )
     with open(migration, encoding="utf-8") as fh:
         sql = fh.read()

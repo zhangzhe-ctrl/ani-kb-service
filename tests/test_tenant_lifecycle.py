@@ -181,9 +181,9 @@ def _command_row(phase="ACCEPTED"):
 # ── proto surface ───────────────────────────────────────────────────────────
 
 
-def test_migration_015_declares_control_schema():
+def test_migration_016_declares_control_schema():
     migration = os.path.join(
-        _SERVICE_ROOT, "migrations", "015_kb_tenant_lifecycle.sql"
+        _SERVICE_ROOT, "migrations", "016_kb_tenant_lifecycle.sql"
     )
     with open(migration, encoding="utf-8") as fh:
         sql = fh.read()

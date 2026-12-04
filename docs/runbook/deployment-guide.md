@@ -13,7 +13,7 @@
 |---|---|---|
 | **kb-service** | KB 主服务，HTTP :8002（`/readyz`）+ gRPC :50053 | 必需 |
 | **rag-engine** | 解析/Embed/Generate 引擎，gRPC :50052 | 必需 |
-| **p4-resolver-stub** | gRPC :9104，实现 `inference.internal.v1 ResolveInternalEndpoint`，把 inference 服务名解析为集群内 predictor 地址 | 没有真实 inference-service 时必需（测试/开发环境） |
+| **inference-service** | 推理控制面，实现 `inference.v1.InferenceServiceManager/ResolveInternalEndpoint`：按推理服务版本 UUID 解析该租户的运行地址；kb 侧经 mTLS 调用 | 必需 |
 | **governance** | 控制面，KB REST API 由它转发到 kb-service gRPC | 必需（需含 KB 路由的镜像） |
 | **PostgreSQL** | kb 业务库（kb_lab / kb_p4test），账号 `ani_app_user` | 必需 |
 | **Milvus** | 向量库（kb-service 直连 `:19530`，不经 Core） | 必需 |
@@ -34,7 +34,8 @@ CREATE USER ani_app_user WITH PASSWORD '<密码>';
 GRANT ALL PRIVILEGES ON DATABASE kb_lab TO ani_app_user;
 ```
 
-2. 迁移：`psql -d kb_lab -f migrations/000-...sql` 依序跑 `000` 到 `014`（共 9 张表）。
+2. 迁移：`psql -d kb_lab -f migrations/000-...sql` 依序跑 `000` 到 `015`（共 9 张表 +
+   `kb_inference_service_mapping` 映射表）。
 3. 种子（governance 侧）：执行 `register-kb-svc-permissions.sql`（psql 变量
    `tenant_id` / `role_id` / `module=MODEL`，advisory lock 71919004）—— 注册
    KBService 的 24 条 API 权限、`kb:knowledge:read/write` 权限并绑定到角色。
@@ -75,7 +76,12 @@ MILVUS_TIMEOUT: "10.0"
 RUSTFS_ENDPOINT: ani-rustfs-svc.ani-platform:9000                     # 旧名 MINIO_ENDPOINT 仍兼容
 RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY / RUSTFS_SECURE: "true" / RUSTFS_BUCKET: ani-kb-docs   # 旧名 MINIO_* 仍兼容
 RUSTFS_PUBLIC_ENDPOINT: ani-rustfs-svc.ani-platform:9000   # 文档上传签名统一前缀 https://ani-rustfs-svc.ani-platform:9000（旧名 MINIO_PUBLIC_ENDPOINT 仍兼容）
-INFERENCE_SERVICE_GRPC_ADDR: p4-resolver-stub.ani-kb-lab.svc.cluster.local:9104
+INFERENCE_SERVICE_GRPC_ADDR: ani-inference-grpc.ani-system.svc.cluster.local:19090
+INFERENCE_SERVICE_TLS_NAME: ani-inference.ani.internal   # 服务端证书 DNS SAN（ssl_target_name_override）
+INFERENCE_MTLS_CERT_DIR: /etc/ani-inference-tls          # 挂载 Secret ani-kb-inference-tls（ca.crt/tls.crt/tls.key）；留空=明文，仅限开发
+KB_EMBEDDING_SERVICE_ID: <embedding 版本 UUID>            # 仅单租户部署兜底；多租户留空
+KB_CHAT_SERVICE_ID: <chat 版本 UUID>                      # 仅单租户部署兜底；多租户留空
+KB_INFERENCE_SELFCHECK_TENANT_ID: <租户 UUID>             # 启动自检租户；留空跳过
 SSL_CERT_FILE: /etc/ani-ca/ca.crt                   # 挂载自签 CA（rustfs/milvus HTTPS）
 NATS_URL: nats://<token>@nats.ani-platform.svc.cluster.local:4222
 VALKEY_URL: redis://:<密码>@valkey.ani-platform.svc.cluster.local:6379/0   # 旧名 REDIS_URL 仍兼容；scheme 保留 redis://
@@ -84,6 +90,9 @@ KB_REBUILD_CONSUMER_ENABLED: "true"                 # 无 NATS 时改 false
 LOG_LEVEL: INFO
 ```
 
+> 旧模型名 → 版本 UUID 的升级与回填步骤见
+> [deploy/kubernetes/UPGRADE.md](../../deploy/kubernetes/UPGRADE.md)。
+
 ### rag-engine 环境变量
 
 ```yaml
@@ -91,11 +100,6 @@ RAG_EMBEDDING_MODEL: <embedding served-model 名>
 GRPC_BIND_ADDR: "[::]:50052"
 SSL_CERT_FILE: /etc/ani-ca/ca.crt
 ```
-
-### p4-resolver-stub
-
-复用 kb-service 镜像，启动 stub 入口，gRPC :9104。MAP 形如：
-`<served-model 名> → http://<predictor>.<tenant-ns>.svc:80/v1 (embed|generate)`。
 
 ### 暴露端口
 
@@ -169,7 +173,7 @@ curl -sS http://<console>:30080/api/v1/svc/knowledge-bases?limit=5 \
 
 | 环境 | 组件 | 版本 | 状态 |
 |---|---|---|---|
-| 10.10.1.66（旧集群） | kb-service / p4-resolver-stub | kb-20261124b | 已升级 ✓ |
+| 10.10.1.66（旧集群） | kb-service / inference-service | kb-20261124b | 已升级 ✓ |
 | 10.10.1.66（旧集群） | rag-engine | p4test（= 当前代码） | ✓ |
 | 10.10.1.66（旧集群） | governance | kb-timeout-20261124 | 已升级 ✓（KB 路由恢复，kb-list 200） |
 | 192.168.102.66 | 全套（含 kb-timeout 修复） | — | **被 11-25 凌晨的重新部署覆盖**，governance 现为官方 1.6.1-beta.2（无 KB 路由）、`ani-kb-lab` ns 已被删除，需按本指南重部署 |

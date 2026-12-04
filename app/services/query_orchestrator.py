@@ -128,6 +128,7 @@ class QueryOrchestrator:
         history: list[dict[str, str]],
         embed_runtime_endpoint: str = "",
         generate_runtime_endpoint: str = "",
+        model_version_id: str = "",
     ) -> QueryResult:
         """Run a synchronous RAG query and return a QueryResult.
 
@@ -142,6 +143,11 @@ class QueryOrchestrator:
         inference services with distinct cluster endpoints, so the retrieval
         (embed) leg and the generation leg each receive their own resolved
         endpoint (``embed_runtime_endpoint`` / ``generate_runtime_endpoint``).
+
+        ``model_version_id`` is carried for audit/metrics attribution: the
+        migration plan (kb-inference-migration-plan.md) requires the resolved
+        embedding-model version to be recorded, and it is also the cache key
+        for a model's embedding dimension. It does not affect orchestration.
         """
         # 1. retrieve → (sources, max_score)
         #    sources already deduped + parent-backfilled by RetrieveService.
@@ -247,6 +253,7 @@ class QueryOrchestrator:
         history: list[dict[str, str]],
         embed_runtime_endpoint: str = "",
         generate_runtime_endpoint: str = "",
+        model_version_id: str = "",
     ) -> AsyncIterator[Any]:
         """Streaming RAG query — async generator (issue-038: Retrieve RPC).
 

@@ -79,17 +79,16 @@ _PIN = {
         os.path.join(_SERVICE_ROOT, "proto", "rag", "v1", "rag.proto"),
         os.path.join(_SERVICE_ROOT, "rag-engine", "app", "grpc", "rag.proto"),
     ),
-    # 内部推理端点解析（inference.internal.v1）：文件目录跟随上游 Go 生成物
-    # 路径 inference/resolver/v1（服务 InferenceEndpointResolver，上游 #196 起
-    # 旧 control 兼容路径双侧移除），proto 包名保持 inference.internal.v1。
-    "inference.internal.v1": (
+    # 推理服务端点解析（inference.v1）：KB 为消费方，proto 真源在 Inference
+    # 仓；本仓保留一份副本用于生成客户端桩（kb-inference-migration-plan.md §〇）。
+    "inference.v1": (
         os.path.join(
-            _SERVICE_ROOT, "proto", "inference", "resolver", "v1",
-            "inference_endpoint_resolver.proto",
+            _SERVICE_ROOT, "proto", "inference", "v1",
+            "inference_service.proto",
         ),
         os.path.join(
-            _REPO_ROOT, "api", "proto", "inference", "resolver", "v1",
-            "inference_endpoint_resolver.proto",
+            _REPO_ROOT, "api", "proto", "inference", "v1",
+            "inference_service.proto",
         ),
     ),
 }
@@ -133,9 +132,9 @@ def test_proto_source_pinned_byte_identical_across_repos(name):
 
 
 def test_kb_service_proto_dir_is_single_source():
-    """对上 proto（kb.v1 + common.v1）、rag.v1 与 inference.internal.v1
-    （resolver）源均在 kb-service/proto/ 下。"""
-    for name in ("kb.v1", "common.v1", "rag.v1", "inference.internal.v1"):
+    """对上 proto（kb.v1 + common.v1）、rag.v1 与 inference.v1 源均在
+    kb-service/proto/ 下。"""
+    for name in ("kb.v1", "common.v1", "rag.v1", "inference.v1"):
         source, _ = _PIN[name]
         assert source.startswith(os.path.join(_SERVICE_ROOT, "proto") + os.sep)
 
@@ -160,9 +159,9 @@ _GENERATED_ARTIFACTS = (
     "app/rag_engine/rag_pb2.py",
     "app/rag_engine/rag_pb2.pyi",
     "app/rag_engine/rag_pb2_grpc.py",
-    "app/generated/inference/resolver/v1/inference_endpoint_resolver_pb2.py",
-    "app/generated/inference/resolver/v1/inference_endpoint_resolver_pb2.pyi",
-    "app/generated/inference/resolver/v1/inference_endpoint_resolver_pb2_grpc.py",
+    "app/generated/inference/v1/inference_service_pb2.py",
+    "app/generated/inference/v1/inference_service_pb2.pyi",
+    "app/generated/inference/v1/inference_service_pb2_grpc.py",
 )
 
 
@@ -199,12 +198,11 @@ def _regen_artifacts(tmp_path):
         str(rag), os.path.join(proto_dir, "rag", "v1"),
         [os.path.join(proto_dir, "rag", "v1", "rag.proto")],
     )
-    # inference.internal.v1 → app/generated/（同构；文件目录 resolver/v1
-    # 随上游 Go 生成物路径，Python 包路径跟随文件路径）。
+    # inference.v1 → app/generated/（同构）。
     _run_protoc(
         str(gen), proto_dir,
-        [os.path.join(proto_dir, "inference", "resolver", "v1",
-                      "inference_endpoint_resolver.proto")],
+        [os.path.join(proto_dir, "inference", "v1",
+                      "inference_service.proto")],
     )
 
     rag_grpc = rag / "rag_pb2_grpc.py"
@@ -226,17 +224,14 @@ def _regen_artifacts(tmp_path):
         "app/rag_engine/rag_pb2.py": rag / "rag_pb2.py",
         "app/rag_engine/rag_pb2.pyi": rag / "rag_pb2.pyi",
         "app/rag_engine/rag_pb2_grpc.py": rag_grpc,
-        "app/generated/inference/resolver/v1/inference_endpoint_resolver_pb2.py": (
-            gen / "inference" / "resolver" / "v1"
-            / "inference_endpoint_resolver_pb2.py"
+        "app/generated/inference/v1/inference_service_pb2.py": (
+            gen / "inference" / "v1" / "inference_service_pb2.py"
         ),
-        "app/generated/inference/resolver/v1/inference_endpoint_resolver_pb2.pyi": (
-            gen / "inference" / "resolver" / "v1"
-            / "inference_endpoint_resolver_pb2.pyi"
+        "app/generated/inference/v1/inference_service_pb2.pyi": (
+            gen / "inference" / "v1" / "inference_service_pb2.pyi"
         ),
-        "app/generated/inference/resolver/v1/inference_endpoint_resolver_pb2_grpc.py": (
-            gen / "inference" / "resolver" / "v1"
-            / "inference_endpoint_resolver_pb2_grpc.py"
+        "app/generated/inference/v1/inference_service_pb2_grpc.py": (
+            gen / "inference" / "v1" / "inference_service_pb2_grpc.py"
         ),
     }
 
