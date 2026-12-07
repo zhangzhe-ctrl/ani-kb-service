@@ -649,6 +649,281 @@ def test_migration_017_declares_disposal_journal():
     assert "GRANT SELECT, INSERT, UPDATE, DELETE ON kb_disposal_items TO ani_app" in sql
 
 
+def test_migration_018_declares_version_scan_journal():
+    migration = os.path.join(
+        _SERVICE_ROOT, "migrations", "018_kb_disposal_object_versions.sql"
+    )
+    with open(migration, encoding="utf-8") as sql_file:
+        sql = sql_file.read()
+    for column in (
+        "object_scan_phase",
+        "object_scan_generation",
+        "object_scan_complete_generation",
+        "object_scan_cursor",
+        "object_verified_at",
+    ):
+        assert column in sql
+    assert "CREATE TABLE IF NOT EXISTS kb_disposal_object_versions" in sql
+    for column in (
+        "disposal_id",
+        "tenant_id",
+        "kb_id",
+        "storage_backend_ref",
+        "bucket",
+        "object_key",
+        "version_kind",
+        "object_version_id",
+        "phase",
+        "first_seen_generation",
+        "last_seen_generation",
+        "last_error",
+        "deleted_observed_at",
+    ):
+        assert column in sql
+    assert (
+        "UNIQUE (disposal_id, storage_backend_ref, bucket, object_key,\n"
+        "                object_version_id)"
+    ) in sql
+    assert "ON DELETE RESTRICT" in sql
+    assert "CHECK (phase <> 'DELETED' OR deleted_observed_at IS NOT NULL)" in sql
+    assert "idx_kb_disposal_object_versions_pending" in sql
+    assert (
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON "
+        "kb_disposal_object_versions TO ani_app"
+    ) in sql
+
+
+class _VersionScanConn:
+    """Minimal asyncpg-like conn for object-version repository SQL tests."""
+
+    def __init__(self, *, parent=None, insert_row=None, existing_kind=None,
+                 status="UPDATE 0"):
+        self.calls: list[tuple[str, tuple]] = []
+        self._parent = parent
+        self._insert_row = insert_row
+        self._existing_kind = existing_kind
+        self._status = status
+
+    async def fetchrow(self, sql, *args):
+        self.calls.append((sql, args))
+        if "FROM kb_disposal_items" in sql and "FOR UPDATE" in sql:
+            return dict(self._parent) if self._parent is not None else None
+        if "INSERT INTO kb_disposal_object_versions" in sql:
+            return self._insert_row
+        if "SELECT version_kind" in sql:
+            if self._existing_kind is None:
+                return None
+            return {"version_kind": self._existing_kind}
+        if "UPDATE kb_disposal_items" in sql:
+            row = dict(self._parent or {})
+            row["object_scan_phase"] = args[3] if len(args) > 3 else None
+            row["object_verified_at"] = (
+                datetime.now(timezone.utc) if len(args) > 4 and args[4] else None
+            )
+            return row
+        return None
+
+    async def fetch(self, sql, *args):
+        self.calls.append((sql, args))
+        return []
+
+    async def fetchval(self, sql, *args):
+        self.calls.append((sql, args))
+        return 0
+
+    async def execute(self, sql, *args):
+        self.calls.append((sql, args))
+        return self._status
+
+
+def _scan_parent(**overrides):
+    parent = {
+        "id": str(uuid.uuid4()),
+        "tenant_id": TENANT_ID,
+        "kb_id": KB_ID,
+        "tenant_close_command_id": COMMAND_ID,
+        "storage_backend_ref": disposal_repo.object_backend_ref(),
+        "object_prefix": f"{KB_ID}/",
+        "disposition": "PURGE",
+        "object_scan_generation": 1,
+        "object_scan_complete_generation": 0,
+        "object_scan_phase": "INVENTORY",
+        "object_verified_at": None,
+    }
+    parent.update(overrides)
+    return parent
+
+
+@pytest.mark.asyncio
+async def test_begin_object_scan_is_generation_cas_and_resets_cursor():
+    conn = _VersionScanConn()
+    await disposal_repo.begin_object_scan_in_tx(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        expected_generation=3,
+        scan_kind="VERIFY_DATA",
+    )
+    sql, args = conn.calls[0]
+    assert "object_scan_generation = object_scan_generation + 1" in sql
+    assert "AND object_scan_generation = $5" in sql
+    assert "tenant_close_command_id = $3" in sql
+    assert "disposition = 'PURGE'" in sql
+    assert "scope_complete\": false" in sql
+    assert args[-1] == 3
+    assert args[3] == "VERIFY_DATA"
+
+
+@pytest.mark.asyncio
+async def test_upsert_object_versions_rejects_batch_over_100():
+    conn = _VersionScanConn(parent=_scan_parent())
+    with pytest.raises(ValueError, match="at most 100"):
+        await disposal_repo.upsert_object_version_items_in_tx(
+            conn,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            command_id=COMMAND_ID,
+            generation=1,
+            entries=[{}] * 101,
+        )
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+async def test_upsert_object_versions_detects_kind_conflict():
+    parent = _scan_parent()
+    conn = _VersionScanConn(parent=parent, existing_kind="DELETE_MARKER")
+    with pytest.raises(
+        disposal_repo.ObjectVersionIdentityConflictError,
+        match="identity conflict",
+    ):
+        await disposal_repo.upsert_object_version_items_in_tx(
+            conn,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            command_id=COMMAND_ID,
+            generation=1,
+            entries=[
+                {
+                    "storage_backend_ref": parent["storage_backend_ref"],
+                    "bucket": "ani-kb-docs",
+                    "object_key": f"{KB_ID}/doc",
+                    "version_kind": "VERSION",
+                    "object_version_id": "v1",
+                }
+            ],
+        )
+    insert_sql, _ = next(
+        (sql, args)
+        for sql, args in conn.calls
+        if "INSERT INTO kb_disposal_object_versions" in sql
+    )
+    assert "ON CONFLICT (disposal_id, storage_backend_ref, bucket," in insert_sql
+    assert "version_kind" in insert_sql
+    assert "GREATEST(" in insert_sql
+
+
+@pytest.mark.asyncio
+async def test_list_pending_object_versions_selects_only_pending_kind():
+    conn = _VersionScanConn()
+    await disposal_repo.list_pending_object_versions(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        delete_kind="DATA",
+    )
+    sql, args = conn.calls[0]
+    assert "v.phase = 'PENDING'" in sql
+    assert "DELETE_ACKED" not in sql
+    assert "DELETED" not in sql
+    assert "BLOCKED" not in sql
+    assert args[-2] == ["UNVERSIONED", "VERSION"]
+
+    await disposal_repo.list_pending_object_versions(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        delete_kind="MARKER",
+    )
+    sql, args = conn.calls[1]
+    assert args[-2] == ["DELETE_MARKER"]
+
+
+@pytest.mark.asyncio
+async def test_mark_object_version_result_cannot_write_deleted():
+    conn = _VersionScanConn()
+    with pytest.raises(ValueError, match="DELETE_ACKED or BLOCKED"):
+        await disposal_repo.mark_object_version_result_in_tx(
+            conn,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            command_id=COMMAND_ID,
+            row_id=str(uuid.uuid4()),
+            expected_phase="PENDING",
+            result="DELETED",
+        )
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+async def test_complete_verify_marks_only_content_deleted_and_requires_marker_phase():
+    parent = _scan_parent(object_scan_generation=2)
+    conn = _VersionScanConn(parent=parent)
+    result = await disposal_repo.complete_object_scan_in_tx(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        generation=2,
+        scan_kind="VERIFY_DATA",
+    )
+    assert result is not None
+    assert result["next_phase"] == "DELETE_MARKERS"
+    assert result["complete"] is False
+    delete_sql, delete_args = next(
+        (sql, args)
+        for sql, args in conn.calls
+        if "SET phase = 'DELETED'" in sql
+    )
+    assert "version_kind = ANY($2::text[])" in delete_sql
+    assert "last_seen_generation < $3" in delete_sql
+    assert delete_args[1] == ["UNVERSIONED", "VERSION"]
+    assert "DELETE_MARKER" not in delete_args[1]
+    update_sql, update_args = next(
+        (sql, args)
+        for sql, args in conn.calls
+        if "UPDATE kb_disposal_items" in sql
+    )
+    assert update_args[-1] is False  # not complete / no verified_at yet
+
+
+@pytest.mark.asyncio
+async def test_complete_final_scan_sets_verified_at_only_when_empty():
+    parent = _scan_parent(object_scan_generation=4)
+    conn = _VersionScanConn(parent=parent)
+    result = await disposal_repo.complete_object_scan_in_tx(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        generation=4,
+        scan_kind="FINAL_SCAN",
+    )
+    assert result is not None
+    assert result["next_phase"] == "COMPLETE"
+    assert result["complete"] is True
+    update_sql, update_args = next(
+        (sql, args)
+        for sql, args in conn.calls
+        if "UPDATE kb_disposal_items" in sql
+    )
+    assert "object_verified_at = CASE" in update_sql
+    assert update_args[-1] is True
+
+
 @pytest.mark.asyncio
 async def test_ordinary_delete_phase_update_cannot_override_close_adoption():
     """The guard makes a late ordinary-Delete best-effort update a no-op once
