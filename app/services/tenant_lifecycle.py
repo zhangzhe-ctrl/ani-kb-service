@@ -29,13 +29,12 @@ from app.core.config import settings
 from app.generated.kb.v1 import tenant_lifecycle_pb2 as lp_pb
 from app.generated.kb.v1 import tenant_lifecycle_pb2_grpc as lp_grpc
 from app.object_store import (
-    ObjectStoreError,
     RustfsObjectStore,
     get_default_object_store,
 )
 from app.repositories import kb_disposal as disposal_repo
 from app.repositories import tenant_lifecycle as repo
-from app.services.kb_disposal import KBDisposalService
+from app.services.kb_disposal import KBDisposalService, object_version_scope
 from app.vector_store import (
     MilvusVectorStore,
     VectorStoreError,
@@ -427,16 +426,6 @@ class TenantLifecycleService:
                         # enough to declare a historical target absent.
                         mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
 
-            if self._object_store is not None:
-                try:
-                    names = await self._object_store.list_object_names(
-                        prefix=f"{kb_id}/"
-                    )
-                except ObjectStoreError:
-                    mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
-                else:
-                    asset_count += len(names)
-
         # KB_CREATE targets whose KB row is no longer visible still count as
         # historical assets; never treat a missing catalog row as empty.
         kb_ids = {str(kb["id"]) for kb in kbs}
@@ -488,28 +477,107 @@ class TenantLifecycleService:
             kbs or int(docs_count) > 0 or issues or items or work_requires_upload_bound
         )
 
-        # A versioned bucket leaves noncurrent versions/delete markers that
-        # the current RustFS adapter cannot retire. This is a known capability
-        # gap, not an unknown query result.
-        versioning_unsupported = False
-        if disposition_name == "PURGE" and has_upload_capable_asset:
-            checker = (
-                getattr(self._object_store, "bucket_versioning_state", None)
-                if self._object_store is not None
-                else None
+        # Complete version inventory of every trusted original KB scope.
+        # An Enabled/Suspended bucket is only a storage mode: the retirement
+        # adapter now enumerates and deletes exact versions/markers, so the
+        # old "bucket versioning state = unsupported" rejection is gone.
+        # This precheck stays read-only (no command/parent/child/generation
+        # writes) and reports unknown on any enumeration/completeness error.
+        version_retirement_capability_missing = False
+        if self._object_store is not None:
+            bucket = getattr(self._object_store, "bucket", None)
+            current_backend = disposal_repo.object_backend_ref()
+            enumerator = getattr(
+                self._object_store, "iter_owned_object_versions", None
             )
-            if checker is None:
+            if enumerator is None or not callable(
+                getattr(
+                    self._object_store, "delete_owned_object_version", None
+                )
+            ):
+                # Known adapter capability gap: listing alone is not enough.
+                version_retirement_capability_missing = True
+            elif (
+                not isinstance(bucket, str)
+                or not bucket
+                or disposal_repo.object_backend_bucket() != bucket
+            ):
                 mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
             else:
-                try:
-                    versioning = str(await checker())
-                except Exception:  # noqa: BLE001 — capability query unknown
-                    mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
-                else:
-                    if versioning in ("Enabled", "Suspended"):
-                        versioning_unsupported = True
-                    elif versioning != "Off":
+                scopes: dict[str, str] = {}
+                for kb in kbs:
+                    kb_id = str(kb["id"])
+                    scopes[kb_id] = f"{kb_id}/"
+                for work in works:
+                    if str(work.get("kind") or "") != "KB_CREATE":
+                        continue
+                    kb_id = str(work.get("kb_id") or "")
+                    if not kb_id:
+                        continue
+                    # A create confirmed cancelled/absent without exposing a
+                    # collection or upload gets no invented object history.
+                    if (
+                        str(work.get("create_outcome") or "") == "ABSENT"
+                        or str(work.get("create_stage") or "")
+                        == "CANCELLED_BEFORE_CREATE"
+                    ):
+                        continue
+                    scopes.setdefault(kb_id, f"{kb_id}/")
+                for issue in issues:
+                    kb_id = str(issue.get("kb_id") or "")
+                    if kb_id:
+                        scopes.setdefault(kb_id, f"{kb_id}/")
+                for item in items:
+                    kb_id = str(item.get("kb_id") or "")
+                    if not kb_id:
                         mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                        continue
+                    item_backend = str(item.get("storage_backend_ref") or "")
+                    if item_backend and item_backend != current_backend:
+                        # The persisted target belongs to another verified
+                        # deployment mapping; this process cannot prove it.
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                        continue
+                    prefix = str(item.get("object_prefix") or f"{kb_id}/")
+                    if prefix != f"{kb_id}/":
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                        continue
+                    scopes.setdefault(kb_id, prefix)
+
+                for kb_id, prefix in scopes.items():
+                    try:
+                        scope = object_version_scope(
+                            tenant_id=resource_tenant_id,
+                            kb_id=kb_id,
+                            storage_backend_ref=current_backend,
+                            bucket=bucket,
+                            object_prefix=prefix,
+                        )
+                    except ValueError:
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                        continue
+                    logical_keys: set[str] = set()
+                    try:
+                        async for (
+                            _bucket,
+                            object_key,
+                            _version_kind,
+                            _object_version_id,
+                        ) in enumerator(scope):
+                            logical_keys.add(object_key)
+                    except Exception:  # noqa: BLE001 — owner enumeration unknown
+                        logger.exception(
+                            "tenant lifecycle: object version inventory failed "
+                            "for tenant=%s kb=%s",
+                            resource_tenant_id,
+                            kb_id,
+                        )
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                    else:
+                        # asset_count stays the logical asset count: several
+                        # versions under one key are one object, while a
+                        # marker-only key is never counted as empty.
+                        asset_count += len(logical_keys)
 
         if unknown:
             return lp_pb.CheckTenantKBDispositionResponse(
@@ -519,7 +587,10 @@ class TenantLifecycleService:
                 unknown=True,
                 checked_at=_ts(checked_at),
             )
-        if versioning_unsupported:
+        if (
+            version_retirement_capability_missing
+            and disposition_name == "PURGE"
+        ):
             return lp_pb.CheckTenantKBDispositionResponse(
                 supported=False,
                 reason_code=(
