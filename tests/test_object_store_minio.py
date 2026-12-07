@@ -684,7 +684,23 @@ async def test_delete_owned_object_version_unversioned_has_no_version_param():
         _version_ref(version_kind="UNVERSIONED", object_version_id="")
     )
 
-    assert internal.calls == [("remove_object", BUCKET, f"{KB}/doc", None)]
+    assert internal.calls == [
+        ("get_bucket_versioning", BUCKET),
+        ("remove_object", BUCKET, f"{KB}/doc", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delete_owned_object_version_refuses_unversioned_after_versioning_change():
+    internal = _FakeMinioClient(versioning_status="Enabled")
+    store = _make_store(client=internal)
+
+    with pytest.raises(ObjectStoreError, match="versioning changed"):
+        await store.delete_owned_object_version(
+            _version_ref(version_kind="UNVERSIONED", object_version_id="")
+        )
+
+    assert not any(call[0] == "remove_object" for call in internal.calls)
 
 
 @pytest.mark.asyncio

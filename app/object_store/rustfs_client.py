@@ -418,6 +418,15 @@ class RustfsObjectStore:
         client = self._get_internal_client()
         try:
             if kind == "UNVERSIONED":
+                versioning = await asyncio.to_thread(
+                    client.get_bucket_versioning, bucket
+                )
+                status = str(getattr(versioning, "status", "") or "").strip()
+                if status:
+                    raise ObjectStoreError(
+                        f"bucket versioning changed to {status}; refusing an "
+                        "unversioned delete"
+                    )
                 await asyncio.to_thread(
                     client.remove_object, bucket, key
                 )
@@ -425,6 +434,8 @@ class RustfsObjectStore:
                 await asyncio.to_thread(
                     client.remove_object, bucket, key, version_id=version_id
                 )
+        except ObjectStoreError:
+            raise
         except Exception as exc:
             raise ObjectStoreError(
                 f"remove {bucket}/{key} version={version_id or '-'} failed: {exc}"
