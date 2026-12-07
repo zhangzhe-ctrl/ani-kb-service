@@ -67,7 +67,8 @@ class _FakeMinioClient:
 
     def __init__(self, *, stat=None, stat_exc=None, presign_exc=None,
                  put_exc=None, remove_exc=None, list_exc=None, objects=None,
-                 versioning_status=None, versioning_exc=None):
+                 versioning_status=None, versioning_exc=None,
+                 version_entries=None):
         self.calls: list[tuple] = []
         self._stat = stat
         self._stat_exc = stat_exc
@@ -78,6 +79,9 @@ class _FakeMinioClient:
         self._objects = objects or []
         self._versioning_status = versioning_status
         self._versioning_exc = versioning_exc
+        # (object_name, version_id, is_delete_marker) tuples for
+        # list_objects(include_version=True).
+        self._version_entries = list(version_entries or [])
 
     def presigned_put_object(self, bucket, key, expires):
         self.calls.append(("presigned_put_object", bucket, key, expires))
@@ -104,15 +108,24 @@ class _FakeMinioClient:
             raise self._stat_exc
         return self._stat or _FakeStat()
 
-    def remove_object(self, bucket, key):
-        self.calls.append(("remove_object", bucket, key))
+    def remove_object(self, bucket, key, version_id=None):
+        self.calls.append(("remove_object", bucket, key, version_id))
         if self._remove_exc is not None:
             raise self._remove_exc
 
-    def list_objects(self, bucket, prefix=None, recursive=False):
-        self.calls.append(("list_objects", bucket, prefix, recursive))
+    def list_objects(self, bucket, prefix=None, recursive=False,
+                     include_version=False):
+        self.calls.append(
+            ("list_objects", bucket, prefix, recursive, include_version)
+        )
         if self._list_exc is not None:
             raise self._list_exc
+        if include_version:
+            return [  # mimic the SDK's lazy iterator of version records
+                _FakeVersionObject(name, version_id, is_delete_marker)
+                for (name, version_id, is_delete_marker) in self._version_entries
+                if name.startswith(prefix or "")
+            ]
         return [  # mimic the SDK's lazy iterator of object records
             _FakeObject(name) for name in self._objects if name.startswith(prefix or "")
         ]
@@ -132,6 +145,13 @@ class _FakeVersioning:
 class _FakeObject:
     def __init__(self, object_name):
         self.object_name = object_name
+
+
+class _FakeVersionObject(_FakeObject):
+    def __init__(self, object_name, version_id, is_delete_marker=False):
+        super().__init__(object_name)
+        self.version_id = version_id
+        self.is_delete_marker = is_delete_marker
 
 
 def _make_store(client=None, public_client=None, **over):
@@ -405,7 +425,7 @@ async def test_remove_object_uses_internal_client_and_is_idempotent():
     store = _make_store(client=internal)
 
     assert await store.remove_object(key=KEY) is True
-    assert internal.calls == [("remove_object", BUCKET, KEY)]
+    assert internal.calls == [("remove_object", BUCKET, KEY, None)]
 
 
 @pytest.mark.asyncio
@@ -439,11 +459,11 @@ async def test_remove_objects_by_prefix_lists_then_deletes_and_counts():
     count = await store.remove_objects_by_prefix(prefix=prefix)
 
     assert count == 2
-    assert internal.calls[0] == ("list_objects", BUCKET, prefix, True)
+    assert internal.calls[0] == ("list_objects", BUCKET, prefix, True, False)
     removed = [c for c in internal.calls if c[0] == "remove_object"]
     assert set(removed) == {
-        ("remove_object", BUCKET, f"{prefix}aaa.png"),
-        ("remove_object", BUCKET, f"{prefix}bbb.jpg"),
+        ("remove_object", BUCKET, f"{prefix}aaa.png", None),
+        ("remove_object", BUCKET, f"{prefix}bbb.jpg", None),
     }
 
 
@@ -494,6 +514,223 @@ async def test_bucket_versioning_state_failure_wraps():
         await store.bucket_versioning_state()
     assert "versioning" in str(exc.value)
     assert exc.value.__cause__ is not None
+
+
+# ── lifecycle: managed object versions (UB-04) ───────────────────────────────
+
+KB = "22222222-2222-2222-2222-222222222222"
+TENANT = "11111111-1111-1111-1111-111111111111"
+BACKEND_REF = f"rustfs:{BUCKET}:localhost:9000"
+SCOPE = {
+    "tenant_id": TENANT,
+    "kb_id": KB,
+    "storage_backend_ref": BACKEND_REF,
+    "bucket": BUCKET,
+    "object_prefix": f"{KB}/",
+}
+
+
+def _version_ref(**overrides):
+    ref = {
+        "tenant_id": TENANT,
+        "kb_id": KB,
+        "storage_backend_ref": BACKEND_REF,
+        "bucket": BUCKET,
+        "object_key": f"{KB}/doc",
+        "version_kind": "VERSION",
+        "object_version_id": "v1",
+    }
+    ref.update(overrides)
+    return ref
+
+
+@pytest.mark.asyncio
+async def test_iter_owned_object_versions_streams_all_version_kinds():
+    internal = _FakeMinioClient(
+        version_entries=[
+            (f"{KB}/doc", "v2", False),
+            (f"{KB}/doc", "v1", False),
+            (f"{KB}/doc", "null", False),
+            (f"{KB}/doc", None, False),
+            (f"{KB}/doc", "dm1", True),
+        ]
+    )
+    store = _make_store(client=internal)
+
+    entries = [entry async for entry in store.iter_owned_object_versions(SCOPE)]
+
+    assert entries == [
+        (BUCKET, f"{KB}/doc", "VERSION", "v2"),
+        (BUCKET, f"{KB}/doc", "VERSION", "v1"),
+        (BUCKET, f"{KB}/doc", "VERSION", "null"),
+        (BUCKET, f"{KB}/doc", "UNVERSIONED", ""),
+        (BUCKET, f"{KB}/doc", "DELETE_MARKER", "dm1"),
+    ]
+    assert internal.calls == [
+        ("list_objects", BUCKET, f"{KB}/", True, True)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_iter_owned_object_versions_rejects_foreign_scope():
+    store = _make_store(client=_FakeMinioClient())
+
+    for scope, message in (
+        (
+            {**SCOPE, "bucket": "other-bucket"},
+            "does not match bucket",
+        ),
+        (
+            {
+                **SCOPE,
+                "bucket": "other-bucket",
+                "storage_backend_ref": "rustfs:other-bucket:host:9000",
+            },
+            "does not match the configured bucket",
+        ),
+        (
+            {**SCOPE, "object_prefix": f"{TENANT}/"},
+            "is not the original KB range",
+        ),
+        (
+            {**SCOPE, "storage_backend_ref": "rustfs:other:host:9000"},
+            "does not match bucket",
+        ),
+        (
+            {**SCOPE, "tenant_id": ""},
+            "requires tenant_id",
+        ),
+    ):
+        with pytest.raises(ValueError, match=message):
+            [entry async for entry in store.iter_owned_object_versions(scope)]
+
+
+@pytest.mark.asyncio
+async def test_iter_owned_object_versions_checks_key_stays_in_kb_range():
+    class _LeakyClient(_FakeMinioClient):
+        def list_objects(self, bucket, prefix=None, recursive=False,
+                         include_version=False):
+            self.calls.append(
+                ("list_objects", bucket, prefix, recursive, include_version)
+            )
+
+            def _gen():
+                yield _FakeVersionObject(f"{KB}/doc", "v1")
+                yield _FakeVersionObject(f"{TENANT}/other", "v1")
+
+            return _gen()
+
+    internal = _LeakyClient()
+    store = _make_store(client=internal)
+
+    with pytest.raises(ObjectStoreError, match="outside the owned prefix"):
+        [entry async for entry in store.iter_owned_object_versions(SCOPE)]
+
+
+@pytest.mark.asyncio
+async def test_iter_owned_object_versions_propagates_stream_error():
+    class _BrokenClient(_FakeMinioClient):
+        def list_objects(self, bucket, prefix=None, recursive=False,
+                         include_version=False):
+            self.calls.append(
+                ("list_objects", bucket, prefix, recursive, include_version)
+            )
+
+            def _gen():
+                yield _FakeVersionObject(f"{KB}/doc", "v1")
+                raise RuntimeError("pagination failed")
+
+            return _gen()
+
+    store = _make_store(client=_BrokenClient())
+
+    received = []
+    with pytest.raises(ObjectStoreError, match="pagination failed") as exc:
+        async for entry in store.iter_owned_object_versions(SCOPE):
+            received.append(entry)
+    # Items before the failure stay visible; the failure is never converted
+    # into a complete empty listing.
+    assert received == [(BUCKET, f"{KB}/doc", "VERSION", "v1")]
+    assert isinstance(exc.value.__cause__, RuntimeError)
+
+
+@pytest.mark.asyncio
+async def test_delete_owned_object_version_passes_exact_version_id():
+    internal = _FakeMinioClient()
+    store = _make_store(client=internal)
+
+    assert await store.delete_owned_object_version(
+        _version_ref(version_kind="VERSION", object_version_id="v1")
+    )
+    assert await store.delete_owned_object_version(
+        _version_ref(version_kind="DELETE_MARKER", object_version_id="dm1")
+    )
+    assert await store.delete_owned_object_version(
+        _version_ref(version_kind="VERSION", object_version_id="null")
+    )
+    assert internal.calls == [
+        ("remove_object", BUCKET, f"{KB}/doc", "v1"),
+        ("remove_object", BUCKET, f"{KB}/doc", "dm1"),
+        ("remove_object", BUCKET, f"{KB}/doc", "null"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delete_owned_object_version_unversioned_has_no_version_param():
+    internal = _FakeMinioClient()
+    store = _make_store(client=internal)
+
+    await store.delete_owned_object_version(
+        _version_ref(version_kind="UNVERSIONED", object_version_id="")
+    )
+
+    assert internal.calls == [("remove_object", BUCKET, f"{KB}/doc", None)]
+
+
+@pytest.mark.asyncio
+async def test_delete_owned_object_version_rejects_inconsistent_ref():
+    store = _make_store(client=_FakeMinioClient())
+
+    for ref, message in (
+        (
+            _version_ref(object_key=f"{TENANT}/doc"),
+            "outside the original KB range",
+        ),
+        (
+            _version_ref(bucket="other-bucket"),
+            "does not match bucket",
+        ),
+        (
+            _version_ref(storage_backend_ref="rustfs:other:host:9000"),
+            "does not match bucket",
+        ),
+        (
+            _version_ref(version_kind="UNVERSIONED", object_version_id="v1"),
+            "must not carry an object_version_id",
+        ),
+        (
+            _version_ref(version_kind="VERSION", object_version_id=""),
+            "requires a non-empty object_version_id",
+        ),
+        (
+            _version_ref(version_kind="BOGUS", object_version_id="v1"),
+            "invalid object version kind",
+        ),
+    ):
+        with pytest.raises(ValueError, match=message):
+            await store.delete_owned_object_version(ref)
+
+
+@pytest.mark.asyncio
+async def test_delete_owned_object_version_wraps_sdk_error():
+    internal = _FakeMinioClient(remove_exc=RuntimeError("access denied"))
+    store = _make_store(client=internal)
+
+    with pytest.raises(ObjectStoreError, match="access denied") as exc:
+        await store.delete_owned_object_version(_version_ref())
+
+    assert exc.value.__cause__ is not None
+    assert ("remove_object", BUCKET, f"{KB}/doc", "v1") in internal.calls
 
 
 @pytest.mark.asyncio
