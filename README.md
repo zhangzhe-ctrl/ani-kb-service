@@ -35,8 +35,8 @@ ANI 平台的知识库领域服务：管理知识库（KB）、文档与解析�
 
 | 端口 | 协议 | 用途 |
 |---|---|---|
-| 8002 | HTTP | `/health`、`/readyz`、`/metrics`、`/debug/tasks`（uvicorn） |
-| 50053 | gRPC | 业务 RPC（`kb.v1.KBService`） |
+| 8002 | HTTP | `/health`、`/readyz`、`/metrics`（uvicorn） |
+| 50053 | gRPC | 业务 RPC（`kb.v1.KBService`）与租户生命周期 RPC（`kb.v1.TenantKBLifecycleService`，入站 mTLS） |
 | 50052 | gRPC | rag-engine（本服务作为客户端） |
 
 **双事件循环**：uvicorn 循环负责 outbox 派发与解析/重建消费者，专用 gRPC 循环负责业务 RPC。

@@ -129,35 +129,6 @@ def _result_pb(row: dict[str, Any]) -> lp_pb.TenantComponentResult:
     return result
 
 
-def _trusted_identity(context: Any, resource_tenant_id: str) -> None:
-    """Allow only governance:tenant-space, pinned to the same target tenant.
-
-    kb-service is plaintext gRPC; this is the same trusted-background-actor
-    convention used by the existing Res tenant-space client. The tenant header
-    must match the request UUID so a trusted caller cannot read/write another
-    tenant's command by guessing its id.
-    """
-    values: dict[str, list[str]] = {}
-    try:
-        for key, value in context.invocation_metadata():
-            values.setdefault(str(key).lower(), []).append(str(value))
-    except Exception:  # noqa: BLE001 — missing metadata is a denial, not a crash
-        values = {}
-    actors = values.get("x-ani-actor", [])
-    tenants = values.get("x-ani-tenant-id", [])
-    if actors != [repo.TRUSTED_TENANT_ACTOR]:
-        context.abort(
-            grpc.StatusCode.PERMISSION_DENIED,
-            "TRUSTED_GOVERNANCE_IDENTITY_REQUIRED",
-        )
-        return
-    if len(tenants) != 1 or tenants[0] != resource_tenant_id:
-        context.abort(
-            grpc.StatusCode.PERMISSION_DENIED,
-            "TRUSTED_TENANT_MISMATCH",
-        )
-
-
 def _abort_for_error(context: Any, exc: Exception) -> None:
     if isinstance(exc, repo.ScopeKeyMismatchError):
         context.abort(grpc.StatusCode.INVALID_ARGUMENT, exc.reason_code)
@@ -653,14 +624,10 @@ class TenantLifecycleService:
                 )
                 if repo.command_is_terminal(accepted):
                     return _result_pb(accepted)
-        # S3-KB-DATA: the real catalog/vector/object disposal core. It loads
-        # the frozen close command/fence/disposition from the database; the
-        # request itself cannot supply or replace them.
-        result = await self._disposal.process(
-            tenant_id=str(normalized["tenant_id"]),
-            command_id=str(accepted["command_id"]),
-        )
-        return _result_pb(result or accepted)
+        # The RPC only accepts/reads the frozen command. The periodic
+        # reconciler continues the catalog/vector/object disposal after the
+        # Governance budget and across process restarts.
+        return _result_pb(accepted)
 
     async def reconcile_disposals(self) -> int:
         """Advance accepted DisposeTenantKB commands on the periodic worker."""
@@ -987,7 +954,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
         return _run_async(coro)
 
     def CheckTenantKBDisposition(self, request, context):
-        _trusted_identity(context, str(request.resource_tenant_id or ""))
         try:
             return self._run(
                 self._service.check_disposition(
@@ -1007,7 +973,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
 
     def FenceTenantKB(self, request, context):
         command = request.command
-        _trusted_identity(context, str(command.resource_tenant_id or ""))
         try:
             return self._run(self._service.fence_command(command))
         except Exception as exc:  # noqa: BLE001
@@ -1016,7 +981,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
 
     def DrainTenantKB(self, request, context):
         command = request.command
-        _trusted_identity(context, str(command.resource_tenant_id or ""))
         try:
             return self._run(self._service.drain_command(command))
         except Exception as exc:  # noqa: BLE001
@@ -1025,7 +989,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
 
     def DisposeTenantKB(self, request, context):
         command = request.command
-        _trusted_identity(context, str(command.resource_tenant_id or ""))
         try:
             return self._run(self._service.dispose_command(command))
         except Exception as exc:  # noqa: BLE001
@@ -1033,7 +996,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
             raise
 
     def GetComponentCommand(self, request, context):
-        _trusted_identity(context, str(request.resource_tenant_id or ""))
         try:
             return self._run(
                 self._service.get_command(

@@ -41,6 +41,7 @@ sys.path.insert(0, _HERE)                       # so `import app...` works
 sys.path.insert(0, os.path.join(_HERE, "app", "generated"))  # so `import common.v1` / `kb.v1` works
 
 from app.api import grpc_server as _grpc_server_module
+from app.api.grpc_auth import KBLifecycleAuthInterceptor
 from app.api.grpc_server import KBServiceServicer, _start_grpc_loop
 from app.core.config import settings
 from app.generated.kb.v1 import kb_service_pb2_grpc as pb_grpc
@@ -231,6 +232,29 @@ def _build_session_cache():
         return None
 
 
+def _grpc_server_credentials() -> grpc.ServerCredentials:
+    """Load the single KB gRPC server identity and require a client certificate."""
+    ca_file = (settings.grpc_tls_ca_file or "").strip()
+    cert_file = (settings.grpc_tls_cert_file or "").strip()
+    key_file = (settings.grpc_tls_key_file or "").strip()
+    if not (ca_file and cert_file and key_file):
+        raise RuntimeError("KB gRPC TLS material is not configured")
+    try:
+        with open(ca_file, "rb") as handle:
+            client_ca = handle.read()
+        with open(cert_file, "rb") as handle:
+            certificate = handle.read()
+        with open(key_file, "rb") as handle:
+            private_key = handle.read()
+    except OSError as exc:
+        raise RuntimeError("KB gRPC TLS material is unreadable") from exc
+    return grpc.ssl_server_credentials(
+        ((private_key, certificate),),
+        root_certificates=client_ca,
+        require_client_auth=True,
+    )
+
+
 def _start_grpc_server(
     pool: asyncpg.Pool,
     session_cache=None,
@@ -243,7 +267,10 @@ def _start_grpc_server(
     The pool must be created on the dedicated gRPC event loop (see
     _build_grpc_pool) so asyncpg connections don't cross event loops.
     """
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=10),
+        interceptors=(KBLifecycleAuthInterceptor(),),
+    )
     pb_grpc.add_KBServiceServicer_to_server(
         KBServiceServicer(
             pool=pool,
@@ -262,7 +289,11 @@ def _start_grpc_server(
     lifecycle_grpc.add_TenantKBLifecycleServiceServicer_to_server(
         TenantKBLifecycleServicer(lifecycle_service), server
     )
-    server.add_insecure_port(f"[::]:{settings.grpc_port}")
+    bound_port = server.add_secure_port(
+        f"[::]:{settings.grpc_port}", _grpc_server_credentials()
+    )
+    if bound_port == 0:
+        raise RuntimeError("KB gRPC secure port binding failed")
     server.start()
     return server
 
@@ -612,33 +643,6 @@ app = FastAPI(title="ANI kb-service", version="1.0.0", lifespan=lifespan)
 @app.get("/health")
 async def health():
     return {"status": "ok"}
-
-
-@app.get("/debug/tasks")
-async def debug_tasks():
-    """List every asyncio task on the uvicorn loop with its current stack.
-
-    Debug endpoint for diagnosing silent background-task hangs (e.g. the
-    outbox dispatcher). ``asyncio.all_tasks()`` shows only tasks that are
-    still referenced or scheduled; a task that raised BaseException while
-    nobody awaited it is garbage-collected and disappears here — that
-    disappearance is itself diagnostic.
-    """
-    import traceback
-
-    out = []
-    for t in asyncio.all_tasks():
-        if t is asyncio.current_task():
-            continue
-        frame = t.get_coro().cr_frame
-        stack = "".join(traceback.format_stack(frame))
-        out.append({
-            "name": t.get_name(),
-            "done": t.done(),
-            "cancelled": t.cancelled(),
-            "stack": stack.splitlines()[-6:],
-        })
-    return {"tasks": out}
 
 
 @app.get("/readyz")

@@ -10,11 +10,9 @@ import json
 import os
 import sys
 import uuid
-from concurrent import futures
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-import grpc
 import pytest
 
 _SERVICE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -27,14 +25,10 @@ from app.consumers.rebuild_consumer import RebuildConsumer
 from app.core.config import settings
 from app.generated.kb.v1 import kb_service_pb2 as kb_pb
 from app.generated.kb.v1 import tenant_lifecycle_pb2 as lp_pb
-from app.generated.kb.v1 import tenant_lifecycle_pb2_grpc as lp_grpc
 from app.outbox.dispatcher import OutboxDispatcher
 from app.repositories import kb_disposal as disposal_repo
 from app.repositories import tenant_lifecycle as repo
-from app.services.tenant_lifecycle import (
-    TenantKBLifecycleServicer,
-    TenantLifecycleService,
-)
+from app.services.tenant_lifecycle import TenantLifecycleService
 
 TENANT_ID = "11111111-1111-1111-1111-111111111111"
 OTHER_TENANT = "99999999-9999-9999-9999-999999999999"
@@ -227,54 +221,6 @@ def test_proto_service_and_field_numbers():
     assert get.fields_by_name["command_id"].number == 2
     check = lp_pb.CheckTenantKBDispositionRequest.DESCRIPTOR
     assert [f.number for f in check.fields] == [1, 2, 3, 4]
-
-
-# ── trusted identity ────────────────────────────────────────────────────────
-
-
-@pytest.fixture
-def lifecycle_server():
-    service = TenantLifecycleService(pool=None)
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
-    lp_grpc.add_TenantKBLifecycleServiceServicer_to_server(
-        TenantKBLifecycleServicer(service), server
-    )
-    port = server.add_insecure_port("[::]:0")
-    server.start()
-    yield f"localhost:{port}"
-    server.stop(grace=None)
-
-
-def test_lifecycle_rpc_requires_trusted_actor(lifecycle_server):
-    stub = lp_grpc.TenantKBLifecycleServiceStub(
-        grpc.insecure_channel(lifecycle_server)
-    )
-    with pytest.raises(grpc.RpcError) as exc:
-        stub.GetComponentCommand(
-            lp_pb.GetComponentCommandRequest(
-                resource_tenant_id=TENANT_ID, command_id=COMMAND_ID
-            )
-        )
-    assert exc.value.code() == grpc.StatusCode.PERMISSION_DENIED
-    assert "TRUSTED_GOVERNANCE_IDENTITY_REQUIRED" in exc.value.details()
-
-
-def test_lifecycle_rpc_rejects_tenant_mismatch(lifecycle_server):
-    stub = lp_grpc.TenantKBLifecycleServiceStub(
-        grpc.insecure_channel(lifecycle_server)
-    )
-    with pytest.raises(grpc.RpcError) as exc:
-        stub.GetComponentCommand(
-            lp_pb.GetComponentCommandRequest(
-                resource_tenant_id=TENANT_ID, command_id=COMMAND_ID
-            ),
-            metadata=(
-                ("x-ani-actor", repo.TRUSTED_TENANT_ACTOR),
-                ("x-ani-tenant-id", OTHER_TENANT),
-            ),
-        )
-    assert exc.value.code() == grpc.StatusCode.PERMISSION_DENIED
-    assert "TRUSTED_TENANT_MISMATCH" in exc.value.details()
 
 
 # ── precheck ────────────────────────────────────────────────────────────────
@@ -720,45 +666,15 @@ async def test_drain_command_blocks_while_unresolved_work_exists(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dispose_requires_drain_and_does_not_claim_retired(monkeypatch):
+async def test_dispose_only_accepts_and_does_not_claim_retired(monkeypatch):
     async def accept(conn, *, command, action):
         return _command_row(phase="ACCEPTED")
 
-    async def get_command(conn, *, tenant_id, command_id):
-        row = _command_row(phase="ACCEPTED")
-        row["action"] = "DISPOSE"
-        return row
-
-    async def get_fence(conn, *, tenant_id, scope_key=None):
-        return {
-            "state": "CLOSING",
-            "close_operation_id": OPERATION_ID,
-            "fenced_at": datetime.now(timezone.utc),
-            "disposition": "PURGE",
-            "retention_ref": "policy/ref",
-            "retention_until": None,
-        }
-
-    async def has_drain(conn, *, tenant_id, scope_key, operation_id):
-        return False
-
-    async def update(conn, **kwargs):
-        row = _command_row(phase=kwargs["phase"])
-        row["effect"] = kwargs.get("effect")
-        row["reason_code"] = kwargs.get("reason_code") or ""
-        row["owner_phase"] = kwargs.get("owner_phase")
-        return row
-
     monkeypatch.setattr(repo, "accept_command_in_tx", accept)
-    monkeypatch.setattr(repo, "get_command", get_command)
-    monkeypatch.setattr(repo, "get_tenant_fence", get_fence)
-    monkeypatch.setattr(repo, "has_succeeded_drain", has_drain)
-    monkeypatch.setattr(repo, "update_command_result_in_tx", update)
 
     service = TenantLifecycleService(pool=_Pool())
     result = await service.dispose_command(_command_pb())
-    assert result.phase == lp_pb.COMPONENT_PHASE_BLOCKED
-    assert result.reason_code == repo.DEPENDENCIES_NOT_DRAINED
+    assert result.phase == lp_pb.COMPONENT_PHASE_ACCEPTED
     assert result.effect != lp_pb.COMPONENT_EFFECT_RETIRED
 
 

@@ -2,7 +2,7 @@
 
 KB 由两个服务组成，均部署在同一命名空间（示例 `ani-platform`，按现场调整）：
 
-- **kb-service**：KB 领域服务。单进程双栈——gRPC `50053`（业务 RPC）+ HTTP `8002`（`/health`、`/readyz`、`/debug/tasks`、`/metrics`）。自管向量（Milvus collection）与对象（RustFS bucket），经 gRPC 依赖 rag-engine，不调用 Core；不提供 mTLS，集群内为明文 gRPC。
+- **kb-service**：KB 领域服务。单进程双栈——gRPC `50053`（业务 RPC，入站 mTLS）+ HTTP `8002`（`/health`、`/readyz`、`/metrics`）。自管向量（Milvus collection）与对象（RustFS bucket），经 gRPC 依赖 rag-engine，不调用 Core；gRPC 服务端证书与客户端 CA 由部署 Secret 提供。
 - **rag-engine**：无状态 RAG 核心（Parse/Embed/Generate/GenerateStream）。gRPC `50052` + HTTP `8001`（`/health`，gRPC 未启动时返回 503）。推理端点由 kb-service 每请求下发，自身不持有任何推理机地址。
 
 governance 通过环境变量 `KB_SERVICE_GRPC_ADDR` 连接 `kb-service.<namespace>.svc.cluster.local:50053`；未接线时其 KB 路由返回 503（接线方式见 ani-governance 仓库 `deploy/`）。

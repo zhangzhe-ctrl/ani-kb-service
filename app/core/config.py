@@ -25,6 +25,18 @@ _KB_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 class Settings(BaseSettings):
     # gRPC server
     grpc_port: int = 50053
+    # Inbound mTLS for the single KB gRPC listener. All three files must be
+    # present and readable; missing material keeps the protected server from
+    # becoming ready instead of starting an insecure listener.
+    grpc_tls_ca_file: str = Field(
+        default="", validation_alias=AliasChoices("KB_GRPC_TLS_CA_FILE")
+    )
+    grpc_tls_cert_file: str = Field(
+        default="", validation_alias=AliasChoices("KB_GRPC_TLS_CERT_FILE")
+    )
+    grpc_tls_key_file: str = Field(
+        default="", validation_alias=AliasChoices("KB_GRPC_TLS_KEY_FILE")
+    )
 
     # PostgreSQL (asyncpg) — maps to env DATABASE_URL.
     # KB-SPLIT-P1F (issue-055, ADR 0001 §四 #1): kb-service 默认指向 kb
