@@ -1078,7 +1078,6 @@ class KBDisposalService:
         ``_purge_ready_reason`` still run first.
         """
         kb_id = str(item["kb_id"])
-        command_id = str(command["command_id"])
         prefix = str(item.get("object_prefix") or f"{kb_id}/")
         backend = str(item.get("storage_backend_ref") or "").strip() or None
         if backend and backend != disposal_repo.object_backend_ref():
@@ -1103,15 +1102,13 @@ class KBDisposalService:
             return
         if not callable(
             getattr(self._object_store, "iter_owned_object_versions", None)
-        ) or not callable(
-            getattr(self._object_store, "delete_owned_object_version", None)
         ):
             await self._mark_object_blocked(
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 last_error=(
                     f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: object store "
-                    "does not implement managed version retirement"
+                    "does not implement managed version inventory"
                 ),
             )
             return

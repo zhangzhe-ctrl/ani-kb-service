@@ -465,6 +465,67 @@ async def test_check_purge_marker_only_key_is_not_empty(monkeypatch):
     assert response.asset_count == 2  # KB row + marker-only logical key
 
 
+class _ListOnlyObjectStore(_FakeObjectStore):
+    delete_owned_object_version = None
+
+
+@pytest.mark.asyncio
+async def test_check_purge_empty_range_does_not_require_delete_capability(
+    monkeypatch,
+):
+    """The empty path only needs a complete inventory; no delete probe."""
+    _patch_check_inventory(
+        monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
+    )
+    _verified_upload_close(monkeypatch)
+    service = TenantLifecycleService(
+        pool=_Pool(_ReadOnlyConn()),
+        vector_store=_FakeVectorStore(present=True),
+        object_store=_ListOnlyObjectStore(entries=[]),
+    )
+    response = await service.check_disposition(
+        resource_tenant_id=TENANT_ID,
+        scope_key=SCOPE,
+        disposition=lp_pb.DATA_DISPOSITION_PURGE,
+    )
+    assert response.supported is True
+    assert response.unknown is False
+
+
+@pytest.mark.asyncio
+async def test_check_purge_nonempty_range_requires_delete_capability(
+    monkeypatch,
+):
+    _patch_check_inventory(
+        monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
+    )
+    _verified_upload_close(monkeypatch)
+    service = TenantLifecycleService(
+        pool=_Pool(_ReadOnlyConn()),
+        vector_store=_FakeVectorStore(present=True),
+        object_store=_ListOnlyObjectStore(
+            entries=[
+                (
+                    settings.rustfs_bucket,
+                    f"{KB_ID}/doc",
+                    "VERSION",
+                    "v1",
+                )
+            ]
+        ),
+    )
+    response = await service.check_disposition(
+        resource_tenant_id=TENANT_ID,
+        scope_key=SCOPE,
+        disposition=lp_pb.DATA_DISPOSITION_PURGE,
+    )
+    assert response.supported is False
+    assert response.reason_code == (
+        disposal_repo.OBJECT_VERSION_RETIREMENT_UNSUPPORTED
+    )
+    assert response.unknown is False
+
+
 @pytest.mark.asyncio
 async def test_check_purge_version_enumeration_failure_is_unknown(monkeypatch):
     _patch_check_inventory(

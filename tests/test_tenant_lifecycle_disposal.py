@@ -680,6 +680,7 @@ def _install_fakes(monkeypatch, state) -> None:
             "scope_index": 0,
             "scope_complete": False,
         }
+        item["object_verified_at"] = None
         item["object_phase"] = "RUNNING"
         item["last_error"] = None
         return dict(item)
@@ -1531,6 +1532,10 @@ async def test_same_key_150_versions_all_registered_and_deleted(monkeypatch):
             _v(f"{KB_ID}/same-key", "VERSION", f"v{i:03d}")
             for i in range(150)
         ]
+        + [
+            _v(f"{KB_ID}/same-key", "DELETE_MARKER", "dm1"),
+            _v(f"{KB_ID}/same-key", "DELETE_MARKER", "dm2"),
+        ]
     )
     service = _service(_VectorStore(present=True), obj)
 
@@ -1538,15 +1543,18 @@ async def test_same_key_150_versions_all_registered_and_deleted(monkeypatch):
 
     assert result["phase"] == "SUCCEEDED"
     rows = list(state["versions"].values())
-    assert len(rows) == 150
+    assert len(rows) == 152
     assert all(row["phase"] == "DELETED" for row in rows)
     assert all(row["first_seen_generation"] > 0 for row in rows)
-    assert len(obj.delete_calls) == 150
+    assert len(obj.delete_calls) == 152
     # The inventory itself is persisted in <=100 batches; no single giant
     # transaction/list conversion.
-    assert state["upsert_batches"][:2] == [100, 50]
+    assert state["upsert_batches"][0] == 100
     assert max(state["upsert_batches"]) <= 100
     assert obj.versions == []
+    assert {
+        call["version_kind"] for call in obj.delete_calls
+    } == {"VERSION", "DELETE_MARKER"}
 
 
 @pytest.mark.asyncio

@@ -484,18 +484,21 @@ class TenantLifecycleService:
         # This precheck stays read-only (no command/parent/child/generation
         # writes) and reports unknown on any enumeration/completeness error.
         version_retirement_capability_missing = False
+        found_object_versions = False
+        delete_capable = True
         if self._object_store is not None:
             bucket = getattr(self._object_store, "bucket", None)
             current_backend = disposal_repo.object_backend_ref()
             enumerator = getattr(
                 self._object_store, "iter_owned_object_versions", None
             )
-            if enumerator is None or not callable(
+            delete_capable = callable(
                 getattr(
                     self._object_store, "delete_owned_object_version", None
                 )
-            ):
-                # Known adapter capability gap: listing alone is not enough.
+            )
+            if enumerator is None:
+                # Cannot prove the scope empty without a complete inventory.
                 version_retirement_capability_missing = True
             elif (
                 not isinstance(bucket, str)
@@ -578,6 +581,8 @@ class TenantLifecycleService:
                         # versions under one key are one object, while a
                         # marker-only key is never counted as empty.
                         asset_count += len(logical_keys)
+                        if logical_keys:
+                            found_object_versions = True
 
         if unknown:
             return lp_pb.CheckTenantKBDispositionResponse(
@@ -588,7 +593,10 @@ class TenantLifecycleService:
                 checked_at=_ts(checked_at),
             )
         if (
-            version_retirement_capability_missing
+            (
+                version_retirement_capability_missing
+                or (found_object_versions and not delete_capable)
+            )
             and disposition_name == "PURGE"
         ):
             return lp_pb.CheckTenantKBDispositionResponse(

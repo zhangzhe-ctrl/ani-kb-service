@@ -716,6 +716,7 @@ async def begin_object_scan_in_tx(
                object_scan_phase = $4,
                object_scan_cursor =
                    '{{"scope_index": 0, "scope_complete": false}}'::jsonb,
+               object_verified_at = NULL,
                object_phase = 'RUNNING',
                last_error = NULL,
                updated_at = now()
