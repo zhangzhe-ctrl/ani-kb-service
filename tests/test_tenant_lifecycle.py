@@ -884,6 +884,28 @@ async def test_dispose_only_accepts_and_does_not_claim_retired(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_dispose_rpc_explicitly_resets_blocked_versions(monkeypatch):
+    reset_calls: list[tuple[str, str]] = []
+
+    async def accept(conn, *, command, action):
+        return _command_row(phase="ACCEPTED")
+
+    async def reset(conn, *, tenant_id, command_id):
+        reset_calls.append((tenant_id, command_id))
+        return 1
+
+    monkeypatch.setattr(repo, "accept_command_in_tx", accept)
+    monkeypatch.setattr(
+        disposal_repo, "reset_blocked_object_versions_for_command_in_tx", reset
+    )
+
+    service = TenantLifecycleService(pool=_Pool())
+    result = await service.dispose_command(_command_pb())
+    assert result.phase == lp_pb.COMPONENT_PHASE_ACCEPTED
+    assert reset_calls == [(TENANT_ID, COMMAND_ID)]
+
+
+@pytest.mark.asyncio
 async def test_get_command_does_not_cross_tenant(monkeypatch):
     async def get_command(conn, *, tenant_id, command_id):
         return None
