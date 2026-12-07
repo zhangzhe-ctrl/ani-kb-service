@@ -104,9 +104,20 @@
   | `{kb_id}/{doc_id}`（正本） | 随 DeleteDocument/DeleteKB 由 kb 清理（best-effort）；不设自动过期，正本是重建真源 |
   | `{kb_id}/{doc_id}/images/` | 随文档删除按前缀批量清理（`remove_objects_by_prefix`） |
   | 未登记对象（presign 后未 complete） | 建议 Object Lifecycle Rule：`Expiration` 24h，回收孤儿上传 |
-- **删除语义**：`_delete_document` 删正本 key + 图片前缀；`_delete_kb` 按
-  `{kb_id}/` 全前缀清理，衔接 #053 `delete_kb_cascade` 的 CASCADE 语义。
-  删除为 **best-effort**：对象存储故障只 warning 不阻断 DB 侧删除。
+- **删除语义**：`_delete_document` 删正本 key + 图片前缀；普通
+  `_delete_kb` 按 `{kb_id}/` 全前缀清理当前对象，衔接 #053
+  `delete_kb_cascade` 的 CASCADE 语义，仍为 **best-effort**：对象存储
+  故障只 warning 不阻断 DB 侧删除。
+- **租户关闭对象清退（UB-04）**：`DisposeTenantKB` 使用受管版本合同，不再
+  依赖普通列表/当前 key 删除。预检只读枚举原 `{kb_id}/` 范围内的全部
+  version 与 delete marker；执行按 INVENTORY（登记版本清单）→ 删除内容
+  版本 → 完整 VERIFY_DATA 确认内容为空 → 删除 delete marker →
+  FINAL_SCAN 全空确认推进，最后一个阶段通过后才完成对象处置。bucket
+  启用或暂停 versioning 均按此合同处理，不能通过关闭 versioning 或普通
+  Delete 兜底；枚举/分页/指定版本删除失败保持未完成并保留真实原因。
+  运行身份需要版本列举（如 `s3:ListBucketVersions`）和指定版本删除
+  （如 `s3:DeleteObjectVersion`）权限；预检不执行删除试探，List 成功不
+  代表 DeleteVersion 已授权。
 - **配额**：在 RustFS 侧对 `ani-kb-docs` 设置桶配额（容量上限）与告警；
   配额值随数据盘规划（`dev-physical-servers(2).md`）确定，避免占满共享数据盘。
 - **镜像/插件类对象**（Harbor 等）不属 kb bucket，另计。
