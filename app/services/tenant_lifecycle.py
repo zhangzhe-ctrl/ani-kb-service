@@ -703,6 +703,14 @@ class TenantLifecycleService:
                 )
                 if repo.command_is_terminal(accepted):
                     return _result_pb(accepted)
+                # An explicit DisposeTenantKB retry is the only path allowed to
+                # return BLOCKED object-version rows to PENDING. The periodic
+                # reconciler must not reset them on every pass.
+                await disposal_repo.reset_blocked_object_versions_for_command_in_tx(
+                    conn,
+                    tenant_id=str(normalized["tenant_id"]),
+                    command_id=str(accepted["command_id"]),
+                )
         # The RPC only accepts/reads the frozen command. The periodic
         # reconciler continues the catalog/vector/object disposal after the
         # Governance budget and across process restarts.

@@ -1498,17 +1498,6 @@ class KBDisposalService:
         """
         command_id = str(command["command_id"])
         kb_id = str(item["kb_id"])
-        generation = int(item.get("object_scan_generation") or 0)
-        async with self._pool.acquire() as conn:
-            async with conn.transaction():
-                await disposal_repo.reset_blocked_object_versions_in_tx(
-                    conn,
-                    tenant_id=tenant_id,
-                    kb_id=kb_id,
-                    command_id=command_id,
-                    generation=generation,
-                    delete_kind=delete_kind,
-                )
         while True:
             async with self._pool.acquire() as conn:
                 rows = await disposal_repo.list_pending_object_versions(

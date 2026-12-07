@@ -974,6 +974,38 @@ async def reset_blocked_object_versions_in_tx(
     return int(str(status).split()[-1])
 
 
+async def reset_blocked_object_versions_for_command_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    command_id: str,
+) -> int:
+    """Explicit Retry recovery: reset BLOCKED children for the whole command.
+
+    Called only when the original DisposeTenantKB command is explicitly
+    accepted again; the periodic reconciler must not reset BLOCKED rows on
+    every pass. A successful reset does not delete anything: the next scan
+    generation still re-verifies and re-deletes the same persisted identities.
+    """
+    await set_tenant_context(conn, tenant_id)
+    status = await conn.execute(
+        """
+        UPDATE kb_disposal_object_versions v
+           SET phase = 'PENDING',
+               updated_at = now()
+          FROM kb_disposal_items i
+         WHERE v.disposal_id = i.id
+           AND v.tenant_id = $1
+           AND i.tenant_close_command_id = $2
+           AND i.disposition = 'PURGE'
+           AND v.phase = 'BLOCKED'
+        """,
+        _uuid(tenant_id),
+        _uuid(command_id),
+    )
+    return int(str(status).split()[-1])
+
+
 async def complete_object_scan_in_tx(
     conn: asyncpg.Connection,
     *,

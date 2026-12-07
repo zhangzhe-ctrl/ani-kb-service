@@ -372,6 +372,13 @@ def _v(key, kind="VERSION", version_id="v1"):
     return {"key": key, "kind": kind, "version_id": version_id}
 
 
+async def _explicit_retry(service, *, tenant_id=TENANT_ID, command_id=COMMAND_ID):
+    """Simulate the explicit DisposeTenantKB retry path (not the reconciler)."""
+    await disposal_repo.reset_blocked_object_versions_for_command_in_tx(
+        None, tenant_id=tenant_id, command_id=command_id
+    )
+
+
 async def _process_to_terminal(service, *, max_calls=8, tenant_id=TENANT_ID,
                                command_id=COMMAND_ID):
     """Advance the close worker until it stops making retryable progress."""
@@ -796,6 +803,14 @@ def _install_fakes(monkeypatch, state) -> None:
                 count += 1
         return count
 
+    async def reset_blocked_for_command(conn, *, tenant_id, command_id):
+        count = 0
+        for row in state["versions"].values():
+            if row["phase"] == "BLOCKED":
+                row["phase"] = "PENDING"
+                count += 1
+        return count
+
     async def complete_scan(
         conn, *, tenant_id, kb_id, command_id, generation, scan_kind
     ):
@@ -999,6 +1014,11 @@ def _install_fakes(monkeypatch, state) -> None:
     )
     monkeypatch.setattr(
         disposal_repo, "reset_blocked_object_versions_in_tx", reset_blocked
+    )
+    monkeypatch.setattr(
+        disposal_repo,
+        "reset_blocked_object_versions_for_command_in_tx",
+        reset_blocked_for_command,
     )
     monkeypatch.setattr(
         disposal_repo, "complete_object_scan_in_tx", complete_scan
@@ -1454,6 +1474,18 @@ async def test_object_failure_keeps_version_identity_and_resumes(monkeypatch):
     # The failed version identity is retained, not replaced by a current key.
     retained = (blocked[0]["object_key"], blocked[0]["object_version_id"])
 
+    # The periodic reconciler must not reset the BLOCKED identity by itself.
+    def retained_attempts():
+        return sum(
+            1 for call in obj.delete_calls
+            if (call["object_key"], call["object_version_id"]) == retained
+        )
+    attempts_before = retained_attempts()
+    still = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    assert still["phase"] in ("BLOCKED", "RUNNING")
+    assert retained_attempts() == attempts_before
+
+    await _explicit_retry(service)
     second = await _process_to_terminal(service)
     assert second["phase"] == "SUCCEEDED"
     attempted = [
@@ -1665,6 +1697,19 @@ async def test_content_delete_failure_does_not_delete_markers(monkeypatch):
     ]
 
     obj._fail_keys = set()
+    # The periodic reconciler must not reset the BLOCKED content identity.
+    def content_attempts():
+        return sum(
+            1 for call in obj.delete_calls
+            if call["object_key"] == content_key
+            and call["version_kind"] == "VERSION"
+        )
+    attempts_before = content_attempts()
+    still = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    assert still["phase"] in ("BLOCKED", "RUNNING")
+    assert content_attempts() == attempts_before
+
+    await _explicit_retry(service)
     result = await _process_to_terminal(service)
 
     assert result["phase"] == "SUCCEEDED"
