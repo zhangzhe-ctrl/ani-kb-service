@@ -1,8 +1,4 @@
--- KB-SPLIT-P3B (issue-062): kb 自包含的 init-script 副本。
--- 内容（live SQL）与 migrations/000_kb_dedicated_roles.sql 完全一致，
--- 由 scripts/validate_kb_pg_init_consistency.py 门禁保证不漂移。
--- compose / 独立部署首次建库时执行本文件，确保应用连接前角色已存在。
--- 注释可自由不同，SQL 语句必须逐行一致（门禁按 live SQL 比对）。
+-- KB 专属数据库唯一的角色准备入口。由数据库管理连接执行；业务结构由 Atlas 迁移。
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ani_app') THEN

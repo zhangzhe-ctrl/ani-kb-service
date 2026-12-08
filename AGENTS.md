@@ -89,3 +89,10 @@
 - 契约源位于 `proto/`。修改后按[现有 Python 生成命令](docs/specs/proto-contract.md#3-python-代码生成命令)同步对应生成物和已约定的 proto 副本。
 - KB 的测试和镜像入口为 `make test`、`make image`，rag-engine 对应入口为 `make -C rag-engine test`、`make -C rag-engine image`。仓库中的 GitHub Actions 定义分别在各自目录调用 `make test`，并在仓库根检查 Git 差异的空白问题。配置见 [KB CI](.github/workflows/kb-service-ci.yml)和 [rag-engine CI](.github/workflows/rag-engine-ci.yml)。
 - 本地启动及所需依赖见 [README](README.md)。集群配置、推理版本 UUID 升级和存储运维分别见 [Kubernetes 部署](deploy/kubernetes/README.md)、[升级说明](deploy/kubernetes/UPGRADE.md)和[存储手册](docs/runbook/storage-ops.md)。
+
+### Atlas 数据库迁移
+
+- 根 `atlas.hcl` 与 `migrations/` 使用 Atlas Community 1.3.0。固定 SHA 为 `1e9544359b6f4e6f1a0668f11024ef6ff2f0ac79`，业务基线截至 `017`。保留 `001` 至 `017` 的原字节，在最新代码上用原生迁移命令追加变化。
+- KB 使用专属数据库，可位于独立 PostgreSQL 或平台 PostgreSQL 实例。由管理连接执行唯一的角色准备 SQL `deploy/init-scripts/kb-pg/00_kb_dedicated_roles.sql`。正式迁移由具备目标对象权限的迁移 LOGIN 以实际 owner 执行，业务通过独立运行身份访问。
+- 正式入口对同一只读原始目录先 validate 再原生 apply，存量核验完整前缀后才显式 baseline。开发重放用独立可丢弃库，现有 CI 使用固定 CE 校验原始 checksum。CI 与发布入口都不修复源 hash。
+- 同步维护 [README](README.md)、[部署手册](docs/runbook/deployment-guide.md)、[Kubernetes README](deploy/kubernetes/README.md) 和[现有 KB workflow](.github/workflows/kb-service-ci.yml)。

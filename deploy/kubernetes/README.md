@@ -20,7 +20,7 @@ governance 通过环境变量 `KB_SERVICE_GRPC_ADDR` 连接 `kb-service.<namespa
 
 | 依赖 | 准备要求 |
 | --- | --- |
-| kb 专属 PostgreSQL | 独立实例或平台 PG 中的专属库（建议库名 `kb`，多环境隔离时按环境命名），用户 `ani_app_user`；角色基线按 [`../init-scripts/kb-pg/00_kb_dedicated_roles.sql`](../init-scripts/kb-pg/00_kb_dedicated_roles.sql) 建立（与 `migrations/000` 一致，由 `make validate-pg-init-consistency` 门禁保证）。集群内 Service 端口通常为 `5432` |
+| kb 专属 PostgreSQL | 独立实例或平台 PG 中的专属库（建议库名 `kb`，多环境隔离时按环境命名），用户 `ani_app_user`；角色基线按 [`../init-scripts/kb-pg/00_kb_dedicated_roles.sql`](../init-scripts/kb-pg/00_kb_dedicated_roles.sql) 建立（唯一角色准备来源）。集群内 Service 端口通常为 `5432` |
 | Milvus | 可达即可（默认端口 `19530`）；kb 自管 collection，无需预建。无鉴权时 Secret 中 `MILVUS_TOKEN` 置空 |
 | RustFS（S3 兼容） | 预签名地址前缀需与 HTTPS 证书 SAN 匹配；bucket 按需创建（模板默认 `ani-kb-docs`）。需在部署命名空间创建 `ani-root-ca` Secret（键 `ca.crt`），主清单将其挂载到 `/etc/ani-ca` 并以 `SSL_CERT_FILE` 指向——kb-service 与 rag-engine 都经该 CA 访问 RustFS HTTPS（rag-engine 的 Parse 会直接下载预签名 URL）。当前部署形态出站 HTTPS 仅 RustFS，bundle 只需包含 RustFS 签发 CA；`SSL_CERT_FILE` 会替换进程默认信任链，未来若接入公网 HTTPS 端点需将公共根证书并入同一 bundle |
 | NATS | JetStream 可达（默认 `4222`），subject `ani.tasks.kb.parse.v2` 由消费端自动使用。带鉴权时凭据写入 URL 并放 Secret |
@@ -169,3 +169,5 @@ kubectl --context "$KB_CONTEXT" -n <tenant-namespace> run kb-policy-deny-http --
 | Valkey | `valkey.ani-platform.svc.cluster.local:6379`（带密码） |
 | resolver | 该环境尚未接入正式推理服务：需按 UPGRADE.md 配置 `INFERENCE_SERVICE_GRPC_ADDR` 指向实现 `inference.v1` 的服务，原先的 `p4-resolver-stub` 已随旧契约移除 |
 | 镜像 | 集群内 Harbor `10.10.1.66:30003/ani-gpu-platform/...`，日期式 tag（如 `kb-20261126c`），拉取 Secret `p4-harbor-pull` |
+
+数据库准备和版本接管按 [Atlas 部署步骤](../README.md#数据库迁移) 执行。在应用或 Job 启动前，实际迁移 LOGIN 对同一只读材料完成原始 validate → Atlas apply → status，使用独立运行连接核对业务权限。

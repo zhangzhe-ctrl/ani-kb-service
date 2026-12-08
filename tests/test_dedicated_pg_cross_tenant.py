@@ -3,8 +3,8 @@
 [ADR 0001 §五-阶段1-5 / §五-阶段1-验收] tests/test_explicit_tenant_isolation.py
 (#054) proved with fakes that every repository query carries the explicit
 ``tenant_id = $N`` filter. This file proves the SAME story against a real
-dedicated-PostgreSQL instance, on the schema a fresh kb database gets from
-replaying migrations 000-014 from zero, exercised under the
+dedicated-PostgreSQL instance, on the schema a fresh KB database gets through the role bootstrap and
+native Atlas migrations, exercised under the
 least-privilege application role (ani_app_user) — covering A+B layer tables,
 kb_operations, and kb_outbox_events.
 
@@ -23,21 +23,12 @@ outbox is covered per its documented semantics (outbox.py):
     (A's and B's events are both listed and both dispatchable) while no
     application repository path ever exposes another tenant's business rows.
 
-Gating: runs ONLY when KB_TEST_ADMIN_DATABASE_URL is set — the URL of a
-superuser/admin connection used to (1) create a throwaway database,
-(2) replay migrations 000-014 from zero (NOTE: this replay is executed
-by the ADMIN, not by SET ROLE ani_migrator — the migrator-role workflow
-is NOT covered here; migration 000 needs CREATEROLE so it always stays
-in the admin phase anyway. Covering the migrator identity is deferred
-to the migration-pipeline issue. The role baseline itself (000) grants
-ani_migrator CONNECT + ALL PRIVILEGES on the database plus
-USAGE/CREATE on schema public, so a SET ROLE replay is not blocked by
-PG15+ public-schema ACLs — but it remains unverified in this file),
-(3) grant ani_app_user the CONNECT + table privileges the
-migrations already install, and (4) set its password. The tests themselves
-then connect AS ani_app_user — proving the least-privilege role really can
-run the whole workload (every INSERT succeeds through the sequence grants of
-migration 014), and that cross-tenant isolation holds with no RLS anywhere.
+Gating: KB_TEST_ADMIN_DATABASE_URL supplies the admin connection. The fixture
+creates an isolated database and executes the deployment role bootstrap. A
+temporary migration LOGIN enters the NOLOGIN ani_migrator owner role to apply
+the Atlas history. The fixture verifies both connection identities and the
+resulting outbox table owner, then connects as ani_app_user for the business
+assertions, including the sequence grants from migration 014.
 
 Follows the env-gated real-PG precedent of
 make test-inference-control-plane-postgres (INFERENCE_TEST_DATABASE_URL):
@@ -53,6 +44,7 @@ deploy/docker/docker-compose.kb-pg.yml maps it on 127.0.0.1:5433):
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import uuid
 from urllib.parse import urlsplit, urlunsplit
@@ -90,7 +82,9 @@ pytestmark = [
 TENANT_A = "11111111-1111-1111-1111-111111111111"
 TENANT_B = "99999999-9999-9999-9999-999999999999"
 
-MIGRATIONS_DIR = os.path.join(_SERVICE_ROOT, "migrations")
+ROLE_BOOTSTRAP = os.path.join(
+    _SERVICE_ROOT, "deploy", "init-scripts", "kb-pg", "00_kb_dedicated_roles.sql"
+)
 
 # Test-scoped app role password (the admin sets it before the app connects).
 APP_USER = "ani_app_user"
@@ -98,6 +92,9 @@ APP_PASSWORD = "kb_test_app_password"
 
 # ── throwaway database plumbing ─────────────────────────────────────────────
 _TEST_DB = f"kb_test_055_{uuid.uuid4().hex[:8]}"
+_MIGRATION_LOGIN = f"{_TEST_DB}_migrate"
+_MIGRATION_PASSWORD = uuid.uuid4().hex
+_MIGRATION_LOGIN_CREATED = False
 _ADMIN_POOL = None          # admin connection (DDL + teardown)
 APP_CONN: asyncpg.Connection | None = None  # shared ani_app_user connection
 # Snapshot of pg_authid.rolpassword for ani_app_user taken BEFORE the test
@@ -143,43 +140,37 @@ async def _restore_app_password() -> None:
         await _admin_execute(f"ALTER ROLE {APP_USER} WITH PASSWORD '{esc}'")
 
 
-def _db_url(db_name: str, *, app_role: bool = False) -> str:
-    """ADMIN_URL rebuilt against ``db_name``, PRESERVING any query params
-    (e.g. ``?sslmode=disable``). With ``app_role`` the auth switches to the
-    least-privilege role via URL userinfo — asyncpg does NOT honor
-    user/password in the query string, so the credentials must go into the
-    authority part of the DSN."""
+def _db_url(db_name: str, *, credentials: tuple[str, str] | None = None) -> str:
+    """Use the test database and optional login while preserving connection options."""
     parts = urlsplit(ADMIN_URL)
     netloc = parts.netloc
-    if app_role:
-        host_part = netloc.rsplit("@", 1)[-1]  # strip admin userinfo
-        netloc = f"{APP_USER}:{APP_PASSWORD}@{host_part}"
+    if credentials is not None:
+        user, password = credentials
+        host_part = netloc.rsplit("@", 1)[-1]
+        netloc = f"{user}:{password}@{host_part}"
     return urlunsplit((parts.scheme, netloc, f"/{db_name}", parts.query, ""))
 
 
-async def _replay_migrations(admin_conn: asyncpg.Connection) -> None:
-    """Replay migrations/000-014 in sorted() order; assert ZERO errors.
-
-    This is the [ADR §五-阶段1-验收] replay-from-zero check itself: the
-    whole baseline (outbox 009, kb_operations 010, B-layer tables 011,
-    isolation rework 012, index 013, sequence grants 014) must build a
-    working schema on an empty dedicated database in one pass.
-    """
-    files = sorted(f for f in os.listdir(MIGRATIONS_DIR) if f.endswith(".sql"))
-    assert files, "no migration files found"
-    for mf in files:
-        with open(os.path.join(MIGRATIONS_DIR, mf), encoding="utf-8") as f:
-            sql = f.read()
-        try:
-            await admin_conn.execute(sql)
-        except Exception as e:  # noqa: BLE001 — surface file+error, fail fast
-            raise AssertionError(f"replay of {mf} failed on a fresh database: {e}") from e
+def _apply_migrations(dsn: str) -> None:
+    atlas = os.environ.get("ATLAS", "atlas")
+    env = dict(os.environ, ATLAS_DATABASE_URL=dsn, ATLAS_NO_UPDATE_NOTIFIER="1")
+    subprocess.run(
+        [atlas, "migrate", "validate", "--dir", "file://migrations"],
+        cwd=_SERVICE_ROOT,
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        [atlas, "migrate", "apply", "--env", "app", "--tx-mode", "file"],
+        cwd=_SERVICE_ROOT,
+        env=env,
+        check=True,
+    )
 
 
 async def _provision() -> asyncpg.Connection:
-    """Create throwaway DB, replay migrations from zero, return an
-    ani_app_user connection to it."""
-    global _SAVED_APP_PASSWORD_HASH, _PASSWORD_HASH_SAVED
+    """Replay migrations as the deployed owner and connect as the application."""
+    global _SAVED_APP_PASSWORD_HASH, _PASSWORD_HASH_SAVED, _MIGRATION_LOGIN_CREATED
 
     admin = await asyncpg.connect(ADMIN_URL)
     try:
@@ -202,40 +193,73 @@ async def _provision() -> asyncpg.Connection:
     try:
         admin = await asyncpg.connect(_db_url(_TEST_DB))
         try:
-            await _replay_migrations(admin)
-            # Migrations assume the roles exist with a password (deployment
-            # secret / compose init script in real deployments). Test instance:
-            # the admin sets it now (the migrator identity is NOLOGIN and not
-            # covered by this file — see module docstring).
+            with open(ROLE_BOOTSTRAP, encoding="utf-8") as bootstrap:
+                await admin.execute(bootstrap.read())
+            await admin.execute(
+                f"CREATE ROLE {_MIGRATION_LOGIN} LOGIN NOSUPERUSER NOCREATEDB "
+                f"NOCREATEROLE NOBYPASSRLS PASSWORD '{_MIGRATION_PASSWORD}'"
+            )
+            _MIGRATION_LOGIN_CREATED = True
+            await admin.execute(f"GRANT ani_migrator TO {_MIGRATION_LOGIN}")
+            await admin.execute(
+                f"ALTER ROLE {_MIGRATION_LOGIN} IN DATABASE {_TEST_DB} SET role TO 'ani_migrator'"
+            )
+            migration_dsn = _db_url(
+                _TEST_DB, credentials=(_MIGRATION_LOGIN, _MIGRATION_PASSWORD)
+            )
+            migration_conn = await asyncpg.connect(migration_dsn)
+            try:
+                identities = await migration_conn.fetchrow("SELECT session_user, current_user")
+                assert tuple(identities) == (_MIGRATION_LOGIN, "ani_migrator")
+            finally:
+                await migration_conn.close()
+            _apply_migrations(migration_dsn)
+            owner = await admin.fetchval(
+                "SELECT tableowner FROM pg_tables "
+                "WHERE schemaname = 'public' AND tablename = 'kb_outbox_events'"
+            )
+            assert owner == "ani_migrator"
             await admin.execute(
                 f"ALTER ROLE {APP_USER} WITH PASSWORD '{APP_PASSWORD}'"
             )
         finally:
             await admin.close()
-        return await asyncpg.connect(_db_url(_TEST_DB, app_role=True))
+        return await asyncpg.connect(
+            _db_url(_TEST_DB, credentials=(APP_USER, APP_PASSWORD))
+        )
     except Exception:
         # yield-fixture semantics: if setup fails before the yield, the
         # teardown never runs — so a failure past CREATE DATABASE must
         # clean up the throwaway DB (and the cluster-level password it
         # already changed) itself before re-raising.
-        await _restore_app_password()
-        await _admin_execute(f'DROP DATABASE IF EXISTS "{_TEST_DB}"')
-        await _close_admin_pool()
+        await _cleanup_database()
         raise
+
+
+async def _cleanup_database() -> None:
+    global _MIGRATION_LOGIN_CREATED
+    try:
+        await _admin_execute(f'DROP DATABASE IF EXISTS "{_TEST_DB}"')
+        if _MIGRATION_LOGIN_CREATED:
+            await _admin_execute(f"DROP ROLE {_MIGRATION_LOGIN}")
+            _MIGRATION_LOGIN_CREATED = False
+    finally:
+        try:
+            await _restore_app_password()
+        finally:
+            await _close_admin_pool()
 
 
 @pytest.fixture(scope="module")
 async def migrated_db():
     global APP_CONN, _ADMIN_POOL
     APP_CONN = await _provision()
-    yield APP_CONN
-    await APP_CONN.close()
-    APP_CONN = None
-    await _admin_execute(f'DROP DATABASE IF EXISTS "{_TEST_DB}"')
-    # Cluster-level state the DROP DATABASE above did NOT revert: put the
-    # role's original password verifier back before closing the admin pool.
-    await _restore_app_password()
-    await _close_admin_pool()
+    try:
+        yield APP_CONN
+    finally:
+        await APP_CONN.close()
+        APP_CONN = None
+        await _cleanup_database()
 
 
 # ── test data: tenant B owns a full hierarchy ────────────────────────────────

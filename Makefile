@@ -37,7 +37,7 @@ RUFF_EXCLUDES := --exclude app/generated --exclude app/rag_engine/rag_pb2.py \
 	--exclude .venv --exclude tests/e2e --exclude rag-engine
 
 .PHONY: help test test-python lint lint-python \
-        validate-architecture validate-sql-centralization validate-pg-init-consistency \
+        validate-architecture validate-sql-centralization \
         validate-migrations image clean
 
 # ── 帮助 ──────────────────────────────────────────────────────────────────────
@@ -46,8 +46,8 @@ help:
 	@echo ""
 	@echo "  门禁:"
 	@echo "    make lint                    ruff 硬错误子集 + mypy scripts"
-	@echo "    make validate-architecture   SQL 集中化 + init/migration 一致性"
-	@echo "    make validate-migrations     migration baseline 结构校验"
+	@echo "    make validate-architecture   SQL 集中化校验"
+	@echo "    make validate-migrations     Atlas 原始迁移目录 checksum"
 	@echo "    make test-python             pytest（tests/）"
 	@echo "    make test                    lint + validate-architecture + validate-migrations + test-python"
 	@echo ""
@@ -77,21 +77,18 @@ lint-python:
 	@echo "✅ kb-service lint valid"
 
 # ── 架构门禁 ──────────────────────────────────────────────────────────────────
-validate-architecture: validate-sql-centralization validate-pg-init-consistency
+validate-architecture: validate-sql-centralization
 	@echo "✅ kb-service architecture guardrails valid"
 
 validate-sql-centralization:
 	@echo "→ 校验 kb 表 SQL 仅存在于 app/repositories/..."
 	$(PYTHON) $(SCRIPTS)/validate_kb_sql_centralization.py
 
-validate-pg-init-consistency:
-	@echo "→ 校验 kb 专属 PG 角色基线 migrations/000 与 init-scripts/00 的一致性..."
-	$(PYTHON) $(SCRIPTS)/validate_kb_pg_init_consistency.py
+# ── Atlas 迁移门禁 ───────────────────────────────────────────────────────────
+ATLAS ?= atlas
 
-# ── migration 基线门禁 ────────────────────────────────────────────────────────
 validate-migrations:
-	@echo "→ 校验 migration baseline 结构（NNN_<name>.sql，000 起无 gap/dup）..."
-	$(PYTHON) $(SCRIPTS)/validate_kb_migrations.py
+	@ATLAS_NO_UPDATE_NOTIFIER=1 $(ATLAS) migrate validate --dir file://migrations
 
 # ── 镜像构建 ──────────────────────────────────────────────────────────────────
 image: validate-architecture validate-migrations

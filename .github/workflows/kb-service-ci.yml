@@ -68,6 +68,20 @@ jobs:
           # 上游发版静默改变门禁行为（本地验证基线 ruff 0.16.2 / mypy 2.3.0）。
           pip install --no-cache-dir ruff==0.16.2 mypy==2.3.0
 
+      - name: Install fixed Atlas Community CLI
+        shell: bash
+        run: |
+          image=docker.io/arigaio/atlas@sha256:57f5560604d8a9595eb2bbd91177a2455e33143842c5691e6cde2fa2c6f1a226
+          docker pull "$image"
+          container=$(docker create "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/kb-atlas-bin"
+          docker cp "$container:/atlas" "$RUNNER_TEMP/kb-atlas-bin/atlas"
+          chmod u+rx "$RUNNER_TEMP/kb-atlas-bin/atlas"
+          ATLAS_NO_UPDATE_NOTIFIER=1 "$RUNNER_TEMP/kb-atlas-bin/atlas" version |
+            grep -Fx 'atlas community version v1.3.0'
+          printf '%s\n' "$RUNNER_TEMP/kb-atlas-bin" >> "$GITHUB_PATH"
+
       # kb 自带 Makefile 门禁（仓库自含，不依赖任何外部根 Makefile）：
       # lint → validate-architecture → validate-migrations → test-python
       - name: Run kb-service gates
