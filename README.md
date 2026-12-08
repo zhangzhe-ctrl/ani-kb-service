@@ -85,8 +85,9 @@ python -m venv .venv
 cp .env.example .env
 #    至少填 DATABASE_URL / RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY / KB_EMBEDDING_MODEL
 
-# 3. 按 deploy/README.md 准备管理 LOGIN、实际迁移 LOGIN 和应用身份。
-# ATLAS_DATABASE_URL 为迁移身份，DATABASE_URL 为业务运行身份。
+# 3. 按下方部署说明准备管理 LOGIN、实际迁移 LOGIN 和应用身份。
+# 通过受控环境注入 ATLAS_DATABASE_URL，DATABASE_URL 仍为业务运行身份。
+export ATLAS_DATABASE_URL="${ATLAS_DATABASE_URL:?需要实际迁移 LOGIN 的连接}"
 export ATLAS_NO_UPDATE_NOTIFIER=1
 PGSERVICE="$KB_BOOTSTRAP_PGSERVICE" psql -X -v ON_ERROR_STOP=1 \
   -f deploy/init-scripts/kb-pg/00_kb_dedicated_roles.sql &&
@@ -95,7 +96,7 @@ atlas migrate apply --env app --tx-mode file &&
 atlas migrate status --env app
 ~~~
 
-确认迁移成功，并通过实际应用连接核对业务表和序列权限后启动：
+管理连接和迁移连接的注入方式见 [部署说明](deploy/README.md#数据库迁移)。迁移完成后，通过实际应用连接核对业务表和序列权限再启动。
 
 ~~~bash
 python main.py  # uvicorn :8002 + gRPC :50053 单进程
@@ -152,7 +153,7 @@ make help           # 列出全部目标
 
 ```bash
 make lint                  # ruff 硬错误子集（E9,F63,F7,F82）+ mypy scripts
-make validate-architecture # kb 表 SQL 集中化 + PG init/migration 一致性
+make validate-architecture # KB 表 SQL 集中化
 make validate-migrations   # 原始迁移 SQL 与 atlas.sum 校验
 make test-python           # pytest
 make test                  # 以上全部
