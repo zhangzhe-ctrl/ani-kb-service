@@ -25,6 +25,8 @@
 
 ## 2. 升级前准备
 
+通过 [数据库迁移步骤](../README.md#数据库迁移) 准备角色并完成原始 validate → Atlas apply/status。实际 Atlas 记录至少包含业务版本 015 后，再执行本文回填和新镜像滚动。
+
 1. **确认推理服务已发布对应版本**：每个将使用的 `inference_service_id` 必须已
    在推理控制面发布，且 `ResolveInternalEndpoint` 能返回 `base_url`（含 `/v1`
    后缀）。发布是异步的，刚发布的服务可能短暂 `UNAVAILABLE`——客户端对该码

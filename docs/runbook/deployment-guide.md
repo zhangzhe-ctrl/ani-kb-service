@@ -2,7 +2,7 @@
 
 > 适用版本：kb-service / rag-engine `kb-20261124b`（含 Milvus drop→create 竞态修复），
 > governance `kb-timeout-20261124`（含 KB 路由 + HTTP 超时修复）。
-> 迁移脚本：`migrations/000-014`（9 张表）。种子 SQL 见
+> 业务迁移由 Atlas Community v1.3.0 执行。种子 SQL 见
 > `ani-governance/scripts/ops/sql/register-kb-svc-permissions.sql`。
 
 ---
@@ -26,16 +26,8 @@
 
 ## 二、数据库准备
 
-1. 建库 + 应用用户：
-
-```sql
-CREATE DATABASE kb_lab;
-CREATE USER ani_app_user WITH PASSWORD '<密码>';
-GRANT ALL PRIVILEGES ON DATABASE kb_lab TO ani_app_user;
-```
-
-2. 迁移：`psql -d kb_lab -f migrations/000-...sql` 依序跑 `000` 到 `015`（共 9 张表 +
-   `kb_inference_service_mapping` 映射表）。
+1. 创建 KB 专属数据库。按 [数据库迁移](../../deploy/README.md#数据库迁移) 用管理连接执行唯一 bootstrap 准备角色。
+2. 以实际迁移 LOGIN 对同一发布材料先运行原始 validate，再执行 Atlas apply/status。旧库按实际完整前缀接管。使用独立运行连接完成权限检查后启动业务。
 3. 种子（governance 侧）：执行 `register-kb-svc-permissions.sql`（psql 变量
    `tenant_id` / `role_id` / `module=MODEL`，advisory lock 71919004）—— 注册
    KBService 的 24 条 API 权限、`kb:knowledge:read/write` 权限并绑定到角色。

@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     # KB-SPLIT-P1F (issue-055, ADR 0001 §四 #1): kb-service 默认指向 kb
     # 专属 PostgreSQL 实例（deploy/docker/docker-compose.kb-pg.yml：
     # 127.0.0.1:5433/ani-kb-postgres），以最小权限应用角色 ani_app_user
-    # 连接（migrations/000_kb_dedicated_roles.sql），不再默认共享库
+    # 连接（deploy/init-scripts/kb-pg/00_kb_dedicated_roles.sql），不再默认共享库
     # localhost:5432/ani。生产/远程环境经 DATABASE_URL env 覆盖。
     database_url: str = "postgresql://ani_app_user:ani_app_dev_password@localhost:5433/kb"
 

@@ -3,8 +3,8 @@
 [ADR 0001 §五-阶段1-5 / §五-阶段1-验收] tests/test_explicit_tenant_isolation.py
 (#054) proved with fakes that every repository query carries the explicit
 ``tenant_id = $N`` filter. This file proves the SAME story against a real
-dedicated-PostgreSQL instance, on the schema a fresh kb database gets from
-replaying migrations 000-014 from zero, exercised under the
+dedicated-PostgreSQL instance, on the schema a fresh KB database gets through the role bootstrap and
+native Atlas migrations, exercised under the
 least-privilege application role (ani_app_user) — covering A+B layer tables,
 kb_operations, and kb_outbox_events.
 
@@ -23,21 +23,12 @@ outbox is covered per its documented semantics (outbox.py):
     (A's and B's events are both listed and both dispatchable) while no
     application repository path ever exposes another tenant's business rows.
 
-Gating: runs ONLY when KB_TEST_ADMIN_DATABASE_URL is set — the URL of a
-superuser/admin connection used to (1) create a throwaway database,
-(2) replay migrations 000-014 from zero (NOTE: this replay is executed
-by the ADMIN, not by SET ROLE ani_migrator — the migrator-role workflow
-is NOT covered here; migration 000 needs CREATEROLE so it always stays
-in the admin phase anyway. Covering the migrator identity is deferred
-to the migration-pipeline issue. The role baseline itself (000) grants
-ani_migrator CONNECT + ALL PRIVILEGES on the database plus
-USAGE/CREATE on schema public, so a SET ROLE replay is not blocked by
-PG15+ public-schema ACLs — but it remains unverified in this file),
-(3) grant ani_app_user the CONNECT + table privileges the
-migrations already install, and (4) set its password. The tests themselves
-then connect AS ani_app_user — proving the least-privilege role really can
-run the whole workload (every INSERT succeeds through the sequence grants of
-migration 014), and that cross-tenant isolation holds with no RLS anywhere.
+Gating: KB_TEST_ADMIN_DATABASE_URL supplies the admin connection. The fixture
+creates an isolated database, executes the deployment role bootstrap, and uses
+the same admin connection identity through native Atlas to validate the raw
+directory and apply the full business history. It then connects as ani_app_user
+for all assertions, including the sequence grants from migration 014. A distinct
+deployment migration LOGIN and its membership are verified separately.
 
 Follows the env-gated real-PG precedent of
 make test-inference-control-plane-postgres (INFERENCE_TEST_DATABASE_URL):
@@ -53,6 +44,7 @@ deploy/docker/docker-compose.kb-pg.yml maps it on 127.0.0.1:5433):
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import uuid
 from urllib.parse import urlsplit, urlunsplit
@@ -90,7 +82,9 @@ pytestmark = [
 TENANT_A = "11111111-1111-1111-1111-111111111111"
 TENANT_B = "99999999-9999-9999-9999-999999999999"
 
-MIGRATIONS_DIR = os.path.join(_SERVICE_ROOT, "migrations")
+ROLE_BOOTSTRAP = os.path.join(
+    _SERVICE_ROOT, "deploy", "init-scripts", "kb-pg", "00_kb_dedicated_roles.sql"
+)
 
 # Test-scoped app role password (the admin sets it before the app connects).
 APP_USER = "ani_app_user"
@@ -157,23 +151,21 @@ def _db_url(db_name: str, *, app_role: bool = False) -> str:
     return urlunsplit((parts.scheme, netloc, f"/{db_name}", parts.query, ""))
 
 
-async def _replay_migrations(admin_conn: asyncpg.Connection) -> None:
-    """Replay migrations/000-014 in sorted() order; assert ZERO errors.
-
-    This is the [ADR §五-阶段1-验收] replay-from-zero check itself: the
-    whole baseline (outbox 009, kb_operations 010, B-layer tables 011,
-    isolation rework 012, index 013, sequence grants 014) must build a
-    working schema on an empty dedicated database in one pass.
-    """
-    files = sorted(f for f in os.listdir(MIGRATIONS_DIR) if f.endswith(".sql"))
-    assert files, "no migration files found"
-    for mf in files:
-        with open(os.path.join(MIGRATIONS_DIR, mf), encoding="utf-8") as f:
-            sql = f.read()
-        try:
-            await admin_conn.execute(sql)
-        except Exception as e:  # noqa: BLE001 — surface file+error, fail fast
-            raise AssertionError(f"replay of {mf} failed on a fresh database: {e}") from e
+def _apply_migrations(dsn: str) -> None:
+    atlas = os.environ.get("ATLAS", "atlas")
+    env = dict(os.environ, ATLAS_DATABASE_URL=dsn, ATLAS_NO_UPDATE_NOTIFIER="1")
+    subprocess.run(
+        [atlas, "migrate", "validate", "--dir", "file://migrations"],
+        cwd=_SERVICE_ROOT,
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        [atlas, "migrate", "apply", "--env", "app", "--tx-mode", "file"],
+        cwd=_SERVICE_ROOT,
+        env=env,
+        check=True,
+    )
 
 
 async def _provision() -> asyncpg.Connection:
@@ -202,7 +194,9 @@ async def _provision() -> asyncpg.Connection:
     try:
         admin = await asyncpg.connect(_db_url(_TEST_DB))
         try:
-            await _replay_migrations(admin)
+            with open(ROLE_BOOTSTRAP, encoding="utf-8") as bootstrap:
+                await admin.execute(bootstrap.read())
+            _apply_migrations(_db_url(_TEST_DB))
             # Migrations assume the roles exist with a password (deployment
             # secret / compose init script in real deployments). Test instance:
             # the admin sets it now (the migrator identity is NOLOGIN and not

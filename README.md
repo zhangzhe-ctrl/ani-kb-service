@@ -65,7 +65,7 @@ app/
   observability/            领域指标与日志关联
   generated/                kb.v1 / common.v1 生成物
 proto/                      契约单一真源（kb / common / rag / inference 四组）
-migrations/                 PostgreSQL 迁移 000-017
+migrations/                 PostgreSQL 业务迁移 001-017 与后续增量
 scripts/                    架构与迁移门禁脚本
 rag-engine/                 同仓的解析引擎服务（独立门禁与发布）
 tests/                      单元与契约测试
@@ -76,7 +76,7 @@ tests/                      单元与契约测试
 前置：Python 3.11，以及 PostgreSQL、Milvus、S3 兼容存储、Valkey（rag-engine 可选，缺省时
 解析链路不可用但服务可启动）。
 
-```bash
+~~~bash
 # 1. 依赖
 python -m venv .venv
 .venv/bin/pip install -r requirements.txt      # Windows: .venv\Scripts\pip install -r requirements.txt
@@ -85,13 +85,21 @@ python -m venv .venv
 cp .env.example .env
 #    至少填 DATABASE_URL / RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY / KB_EMBEDDING_MODEL
 
-# 3. 数据库迁移（按序 000 → 017）
-psql "$DATABASE_URL" -f migrations/000_kb_dedicated_roles.sql
-#    ... 依次执行至 017_kb_disposal_items.sql
+# 3. 按 deploy/README.md 准备管理 LOGIN、实际迁移 LOGIN 和应用身份。
+# ATLAS_DATABASE_URL 为迁移身份，DATABASE_URL 为业务运行身份。
+export ATLAS_NO_UPDATE_NOTIFIER=1
+PGSERVICE="$KB_BOOTSTRAP_PGSERVICE" psql -X -v ON_ERROR_STOP=1 \
+  -f deploy/init-scripts/kb-pg/00_kb_dedicated_roles.sql &&
+atlas migrate validate --dir file://migrations &&
+atlas migrate apply --env app --tx-mode file &&
+atlas migrate status --env app
+~~~
 
-# 4. 启动（uvicorn :8002 + gRPC :50053 单进程）
-python main.py
-```
+确认迁移成功，并通过实际应用连接核对业务表和序列权限后启动：
+
+~~~bash
+python main.py  # uvicorn :8002 + gRPC :50053 单进程
+~~~
 
 验证：
 
@@ -145,7 +153,7 @@ make help           # 列出全部目标
 ```bash
 make lint                  # ruff 硬错误子集（E9,F63,F7,F82）+ mypy scripts
 make validate-architecture # kb 表 SQL 集中化 + PG init/migration 一致性
-make validate-migrations   # migration 基线结构（NNN_<name>.sql，无 gap/dup）
+make validate-migrations   # 原始迁移 SQL 与 atlas.sum 校验
 make test-python           # pytest
 make test                  # 以上全部
 ```
