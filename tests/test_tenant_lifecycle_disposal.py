@@ -1070,9 +1070,9 @@ def test_migration_017_declares_disposal_journal():
     assert "GRANT SELECT, INSERT, UPDATE, DELETE ON kb_disposal_items TO ani_app" in sql
 
 
-def test_migration_018_declares_version_scan_journal():
+def test_version_scan_journal_migration_declares_expected_shape():
     migration = os.path.join(
-        _SERVICE_ROOT, "migrations", "018_kb_disposal_object_versions.sql"
+        _SERVICE_ROOT, "migrations", "20261208123000_kb_disposal_object_versions.sql"
     )
     with open(migration, encoding="utf-8") as sql_file:
         sql = sql_file.read()
