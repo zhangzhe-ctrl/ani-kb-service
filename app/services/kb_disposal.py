@@ -1293,6 +1293,8 @@ class KBDisposalService:
                 if result is None:
                     return
                 error = self._object_scan_conflict(result)
+                if error is None:
+                    error = self._object_scan_blocked_error(result)
                 if error is not None:
                     await self._mark_object_blocked(
                         tenant_id=tenant_id, kb_id=kb_id, last_error=error
@@ -1315,6 +1317,8 @@ class KBDisposalService:
                 if result is None:
                     return
                 error = self._object_scan_conflict(result)
+                if error is None:
+                    error = self._object_scan_blocked_error(result)
                 if error is not None:
                     await self._mark_object_blocked(
                         tenant_id=tenant_id, kb_id=kb_id, last_error=error
@@ -1372,7 +1376,21 @@ class KBDisposalService:
         conflict = self._object_scan_conflict(result)
         if conflict is not None:
             return True, result["item"], conflict
+        blocked = self._object_scan_blocked_error(result)
+        if blocked is not None:
+            return True, result["item"], blocked
         return True, result["item"], None
+
+    @staticmethod
+    def _object_scan_blocked_error(result: dict[str, Any]) -> str | None:
+        """Keep a failed child version visible instead of clearing its error."""
+        blocked = int(result.get("blocked") or 0)
+        if blocked <= 0:
+            return None
+        return (
+            f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: {blocked} object "
+            "version(s) are blocked"
+        )
 
     @staticmethod
     def _object_scan_conflict(result: dict[str, Any]) -> str | None:

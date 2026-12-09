@@ -1,8 +1,8 @@
-"""Inbound mTLS identity and method authorization for the KB lifecycle RPCs.
+"""Inbound mTLS identity and method authorization for KB gRPC.
 
-Only the five trusted tenant-lifecycle methods are exposed to the Governance
-service identity. The ordinary ``kb.v1.KBService`` keeps its existing business
-semantics and is not wrapped by this interceptor.
+The ordinary ``kb.v1.KBService`` is exposed only to the Governance client
+identity. The five tenant-lifecycle methods additionally bind the trusted
+actor and target tenant. Health services remain outside this interceptor.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import grpc
 
 from app.repositories.tenant_lifecycle import TRUSTED_TENANT_ACTOR
 
+KB_SERVICE_PREFIX = "/kb.v1.KBService/"
 LIFECYCLE_SERVICE_PREFIX = "/kb.v1.TenantKBLifecycleService/"
 CHECK_TENANT_KB_DISPOSITION = LIFECYCLE_SERVICE_PREFIX + "CheckTenantKBDisposition"
 FENCE_TENANT_KB = LIFECYCLE_SERVICE_PREFIX + "FenceTenantKB"
@@ -184,6 +185,16 @@ def require_kb_lifecycle_principal(
     return KBLifecyclePrincipal(identity=identity, method=method, tenant_id=tenant)
 
 
+def require_kb_business_principal(context: Any) -> str:
+    """Allow ordinary KBService only from the verified Governance identity."""
+    identity = extract_verified_peer_identity(context)
+    if identity != KB_LIFECYCLE_PRINCIPAL:
+        raise KBLifecycleAuthError(
+            grpc.StatusCode.PERMISSION_DENIED, "KB_SERVICE_CALLER_DENIED"
+        )
+    return identity
+
+
 def _deny_handler(handler: Any, reason: str) -> Any:
     def deny(request: Any, context: Any) -> None:
         context.abort(grpc.StatusCode.PERMISSION_DENIED, reason)
@@ -217,6 +228,64 @@ def _wrap_handler(handler: Any, behavior: Any) -> Any:
     )
 
 
+def _authorize_business_handler(handler: Any) -> Any:
+    """Wrap every KBService handler shape with the Governance identity check."""
+
+    def check(context: Any) -> None:
+        try:
+            require_kb_business_principal(context)
+        except KBLifecycleAuthError as exc:
+            context.abort(exc.code, exc.message)
+
+    if handler.unary_unary is not None:
+        original = handler.unary_unary
+
+        def unary(request: Any, context: Any) -> Any:
+            check(context)
+            return original(request, context)
+
+        return grpc.unary_unary_rpc_method_handler(
+            unary,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+        )
+    if handler.unary_stream is not None:
+        original = handler.unary_stream
+
+        def unary_stream(request: Any, context: Any) -> Any:
+            check(context)
+            return original(request, context)
+
+        return grpc.unary_stream_rpc_method_handler(
+            unary_stream,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+        )
+    if handler.stream_unary is not None:
+        original = handler.stream_unary
+
+        def stream_unary(request_iterator: Any, context: Any) -> Any:
+            check(context)
+            return original(request_iterator, context)
+
+        return grpc.stream_unary_rpc_method_handler(
+            stream_unary,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+        )
+    original = handler.stream_stream
+
+    def stream_stream(request_iterator: Any, context: Any) -> Any:
+        check(context)
+        return original(request_iterator, context)
+
+    return grpc.stream_stream_rpc_method_handler(
+        stream_stream,
+        request_deserializer=handler.request_deserializer,
+        response_serializer=handler.response_serializer,
+    )
+
+
 def _method_name(handler_call_details: Any) -> str:
     method = handler_call_details.method
     if isinstance(method, bytes):
@@ -229,6 +298,11 @@ class KBLifecycleAuthInterceptor(grpc.ServerInterceptor):
 
     def intercept_service(self, continuation: Any, handler_call_details: Any) -> Any:
         method = _method_name(handler_call_details)
+        if method.startswith(KB_SERVICE_PREFIX):
+            handler = continuation(handler_call_details)
+            if handler is None:
+                return None
+            return _authorize_business_handler(handler)
         if not method.startswith(LIFECYCLE_SERVICE_PREFIX):
             return continuation(handler_call_details)
         handler = continuation(handler_call_details)

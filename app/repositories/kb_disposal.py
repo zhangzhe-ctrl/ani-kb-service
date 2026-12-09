@@ -1107,6 +1107,20 @@ async def complete_object_scan_in_tx(
         """,
         disposal_id,
     )
+    blocked = int(
+        await conn.fetchval(
+            """
+            SELECT COUNT(*)
+              FROM kb_disposal_object_versions
+             WHERE disposal_id = $1
+               AND phase = 'BLOCKED'
+               AND version_kind = ANY($2::text[])
+            """,
+            disposal_id,
+            kinds,
+        )
+        or 0
+    )
     remaining = {
         str(row["version_kind"]): int(row["n"]) for row in counts
     }
@@ -1169,6 +1183,7 @@ async def complete_object_scan_in_tx(
         "content_remaining": content_remaining,
         "marker_remaining": marker_remaining,
         "reappeared": reappeared,
+        "blocked": blocked,
         "next_phase": next_phase,
         "complete": complete,
     }

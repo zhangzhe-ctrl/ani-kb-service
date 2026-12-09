@@ -25,6 +25,7 @@ from app.api.grpc_auth import (
     KBLifecycleAuthInterceptor,
     extract_verified_peer_identity,
     read_single_metadata,
+    require_kb_business_principal,
     require_kb_lifecycle_principal,
 )
 from app.generated.kb.v1 import tenant_lifecycle_pb2 as lp_pb
@@ -109,6 +110,46 @@ def test_read_single_metadata_rejects_missing_duplicate_and_empty():
             FakeContext(metadata=metadata),
             "x-ani-actor",
         )
+
+
+def test_interceptor_requires_governance_for_business_methods():
+    interceptor = KBLifecycleAuthInterceptor()
+    details = type("Details", (), {"method": "/kb.v1.KBService/ListKBs"})()
+
+    unary = grpc.unary_unary_rpc_method_handler(
+        lambda request, context: "ok",
+        request_deserializer=None,
+        response_serializer=None,
+    )
+    wrapped = interceptor.intercept_service(lambda _: unary, details)
+    with pytest.raises(FakeAbort) as exc:
+        wrapped.unary_unary(None, FakeContext(identities=(b"ani-inference",)))
+    assert exc.value.code == grpc.StatusCode.PERMISSION_DENIED
+    assert wrapped.unary_unary(None, FakeContext()) == "ok"
+
+    streaming = grpc.unary_stream_rpc_method_handler(
+        lambda request, context: iter(("ok",)),
+        request_deserializer=None,
+        response_serializer=None,
+    )
+    wrapped_stream = interceptor.intercept_service(lambda _: streaming, details)
+    with pytest.raises(FakeAbort) as stream_exc:
+        list(wrapped_stream.unary_stream(None, FakeContext(identities=(b"ani-inference",))))
+    assert stream_exc.value.code == grpc.StatusCode.PERMISSION_DENIED
+
+
+def test_require_business_principal_accepts_only_governance():
+    assert require_kb_business_principal(FakeContext()) == "ani-governance"
+    _expect(
+        grpc.StatusCode.PERMISSION_DENIED,
+        require_kb_business_principal,
+        FakeContext(identities=(b"ani-inference",)),
+    )
+    _expect(
+        grpc.StatusCode.UNAUTHENTICATED,
+        require_kb_business_principal,
+        FakeContext(auth={"transport_security_type": [b"insecure"]}),
+    )
 
 
 def test_require_principal_accepts_only_exact_governance_identity():
