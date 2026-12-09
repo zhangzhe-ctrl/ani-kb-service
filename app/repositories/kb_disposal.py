@@ -45,6 +45,21 @@ VECTOR_IDENTITY_SOURCES = (
     "NONE_CONFIRMED",
 )
 VECTOR_CREATE_OUTCOMES = ("PRESENT", "ABSENT", "UNKNOWN")
+OBJECT_SCAN_KINDS = ("INVENTORY", "VERIFY_DATA", "FINAL_SCAN")
+OBJECT_SCAN_PHASES = (
+    "INVENTORY",
+    "DELETE_DATA",
+    "VERIFY_DATA",
+    "DELETE_MARKERS",
+    "FINAL_SCAN",
+    "COMPLETE",
+)
+OBJECT_VERSION_KINDS = ("UNVERSIONED", "VERSION", "DELETE_MARKER")
+OBJECT_VERSION_PHASES = ("PENDING", "DELETE_ACKED", "DELETED", "BLOCKED")
+_OBJECT_DELETE_KINDS = {
+    "DATA": ("UNVERSIONED", "VERSION"),
+    "MARKER": ("DELETE_MARKER",),
+}
 
 _ITEM_COLUMNS = """
     tenant_id, kb_id, id, command_id, tenant_close_command_id,
@@ -52,7 +67,19 @@ _ITEM_COLUMNS = """
     vector_original_work_id, vector_create_outcome, vector_target_checked_at,
     object_prefix, storage_backend_ref, disposition,
     catalog_phase, vector_phase, object_phase, source_snapshot,
+    object_scan_phase, object_scan_generation,
+    object_scan_complete_generation, object_scan_cursor, object_verified_at,
     last_error, result_ref, created_at, updated_at
+"""
+
+# Qualified for the JOIN/UPDATE ... FROM statements below: kb_disposal_items
+# also has id/tenant_id/kb_id/last_error/... and unqualified columns would be
+# ambiguous.
+_VERSION_COLUMNS = """
+    v.id, v.disposal_id, v.tenant_id, v.kb_id, v.storage_backend_ref,
+    v.bucket, v.object_key, v.version_kind, v.object_version_id, v.phase,
+    v.first_seen_generation, v.last_seen_generation, v.last_error,
+    v.deleted_observed_at, v.created_at, v.updated_at
 """
 
 
@@ -60,6 +87,25 @@ class DisposalConflictError(Exception):
     """An existing disposal row cannot be silently rewritten."""
 
     reason_code = DISPOSAL_INTENT_CONFLICT
+
+
+class ObjectVersionIdentityConflictError(Exception):
+    """One physical version identity was observed with a different kind.
+
+    The unique key deliberately excludes ``version_kind``: a VERSION turning
+    into a DELETE_MARKER (or vice versa) for the same bucket/key/version id
+    is a storage observation conflict, never a second row.
+    """
+
+
+class StaleObjectScanError(Exception):
+    """The caller's object-scan generation is no longer current.
+
+    KB's original close worker has no separate lease column: the frozen
+    close-command association plus the parent ``object_scan_generation``
+    CAS is the effective worker/generation guard. A stale scanner must not
+    write observations or completion.
+    """
 
 
 def vector_backend_ref() -> str:
@@ -73,6 +119,11 @@ def object_backend_ref() -> str:
     bucket = (settings.rustfs_bucket or "").strip()
     endpoint = (settings.rustfs_endpoint or "").strip()
     return f"rustfs:{bucket}:{endpoint}"
+
+
+def object_backend_bucket() -> str | None:
+    """Bucket part of the current verified object backend mapping."""
+    return _backend_bucket(object_backend_ref())
 
 
 def _uuid(value: str | uuid.UUID) -> uuid.UUID:
@@ -104,7 +155,17 @@ def _item_row(row: Any) -> dict[str, Any] | None:
         return None
     result = dict(row)
     result["source_snapshot"] = _jsonb(result.get("source_snapshot"))
+    result["object_scan_cursor"] = _jsonb(result.get("object_scan_cursor"))
     return result
+
+
+def _backend_bucket(backend_ref: str) -> str | None:
+    """Bucket part of ``rustfs:{bucket}:{endpoint}`` (endpoint may have ':')."""
+    prefix = "rustfs:"
+    if not backend_ref.startswith(prefix):
+        return None
+    bucket, sep, _endpoint = backend_ref[len(prefix):].partition(":")
+    return bucket if sep and bucket else None
 
 
 def kb_source_snapshot(kb_row: dict[str, Any]) -> dict[str, Any]:
@@ -542,6 +603,610 @@ async def reserve_kb_disposal_in_tx(
     return result
 
 
+# ── managed object-version scan (UB-04) ─────────────────────────────────────
+#
+# The frozen close command association (tenant_close_command_id) plus the
+# parent object_scan_generation CAS is KB's effective worker lease: the
+# existing close worker has no separate lease column and this journal must
+# not invent a second lock. Every write below re-checks tenant/KB/command/
+# PURGE disposition and the generation it was given.
+
+
+async def _lock_object_scan_parent(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    command_id: str,
+) -> dict[str, Any] | None:
+    row = await conn.fetchrow(
+        f"""
+        SELECT {_ITEM_COLUMNS}
+          FROM kb_disposal_items
+         WHERE tenant_id = $1 AND kb_id = $2
+           AND tenant_close_command_id = $3
+           AND disposition = 'PURGE'
+         FOR UPDATE
+        """,
+        _uuid(tenant_id),
+        _uuid(kb_id),
+        _uuid(command_id),
+    )
+    return _item_row(row)
+
+
+def _scan_kind_values(delete_kind: str) -> tuple[str, ...]:
+    try:
+        return _OBJECT_DELETE_KINDS[delete_kind]
+    except KeyError as exc:
+        raise ValueError(f"invalid object delete kind: {delete_kind!r}") from exc
+
+
+def _validate_object_version_entry(
+    entry: dict[str, Any], *, parent: dict[str, Any], bucket: str
+) -> tuple[str, str, str, str]:
+    """Validate one observed version against the frozen parent scope."""
+    storage_backend_ref = str(entry.get("storage_backend_ref") or "").strip()
+    entry_bucket = str(entry.get("bucket") or "").strip()
+    object_key = entry.get("object_key")
+    version_kind = str(entry.get("version_kind") or "")
+    raw_version_id = entry.get("object_version_id")
+    version_id = "" if raw_version_id is None else str(raw_version_id)
+    kb_id = str(parent["kb_id"])
+    prefix = str(parent.get("object_prefix") or f"{kb_id}/")
+    if entry_bucket != bucket:
+        raise ValueError(
+            "object version batch mixes buckets from different scopes"
+        )
+    if not storage_backend_ref or storage_backend_ref != str(
+        parent.get("storage_backend_ref") or ""
+    ):
+        raise ValueError(
+            "object version backend does not match the frozen disposal target"
+        )
+    if _backend_bucket(storage_backend_ref) != bucket:
+        raise ValueError(
+            "object version bucket does not match its storage backend reference"
+        )
+    if not isinstance(object_key, str) or not object_key.startswith(prefix):
+        raise ValueError(
+            f"object key {object_key!r} is outside the frozen KB prefix {prefix!r}"
+        )
+    if version_kind not in OBJECT_VERSION_KINDS:
+        raise ValueError(f"invalid object version kind: {version_kind!r}")
+    if version_kind == "UNVERSIONED":
+        if version_id:
+            raise ValueError(
+                "UNVERSIONED must not carry an object_version_id"
+            )
+    elif not version_id:
+        raise ValueError(
+            f"{version_kind} requires a non-empty object_version_id"
+        )
+    return storage_backend_ref, object_key, version_kind, version_id
+
+
+async def begin_object_scan_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    command_id: str,
+    expected_generation: int,
+    scan_kind: str,
+) -> dict[str, Any] | None:
+    """Start a new complete-scan generation in the parent row.
+
+    ``expected_generation`` is the generation the caller read. The UPDATE is
+    a CAS: a competing worker that already began a new generation makes this
+    call return ``None`` without resetting anything. A failed/interrupted
+    scan therefore always starts from the full scope again (the cursor is
+    reset, never a last key).
+    """
+    if scan_kind not in OBJECT_SCAN_KINDS:
+        raise ValueError(f"invalid object scan kind: {scan_kind!r}")
+    expected = int(expected_generation)
+    if expected < 0:
+        raise ValueError("expected_generation must be >= 0")
+    await set_tenant_context(conn, tenant_id)
+    row = await conn.fetchrow(
+        f"""
+        UPDATE kb_disposal_items
+           SET object_scan_generation = object_scan_generation + 1,
+               object_scan_phase = $4,
+               object_scan_cursor =
+                   '{{"scope_index": 0, "scope_complete": false}}'::jsonb,
+               object_verified_at = NULL,
+               object_phase = 'RUNNING',
+               last_error = NULL,
+               updated_at = now()
+         WHERE tenant_id = $1 AND kb_id = $2
+           AND tenant_close_command_id = $3
+           AND disposition = 'PURGE'
+           AND object_scan_generation = $5
+         RETURNING {_ITEM_COLUMNS}
+        """,
+        _uuid(tenant_id),
+        _uuid(kb_id),
+        _uuid(command_id),
+        scan_kind,
+        expected,
+    )
+    return _item_row(row)
+
+
+async def upsert_object_version_items_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    command_id: str,
+    generation: int,
+    entries: list[dict[str, Any]],
+) -> int:
+    """Persist up to 100 observed versions for the current scan generation.
+
+    First observation inserts ``first_seen_generation=last_seen_generation=
+    generation``; an existing row only advances ``last_seen_generation``.
+    The same (bucket, key, version id) observed with a different
+    ``version_kind`` raises ``ObjectVersionIdentityConflictError`` instead of
+    creating/overwriting a second identity.
+    """
+    if len(entries) > 100:
+        raise ValueError("at most 100 object versions per registration batch")
+    if not entries:
+        return 0
+    gen = int(generation)
+    if gen <= 0:
+        raise ValueError("object scan generation must be positive")
+    await set_tenant_context(conn, tenant_id)
+    parent = await _lock_object_scan_parent(
+        conn, tenant_id=tenant_id, kb_id=kb_id, command_id=command_id
+    )
+    if parent is None:
+        raise LookupError("kb_disposal_items row not found for close command")
+    if int(parent.get("object_scan_generation") or 0) != gen:
+        raise StaleObjectScanError(
+            "object scan generation changed before the batch was persisted"
+        )
+    bucket = str(entries[0].get("bucket") or "")
+    if not bucket:
+        raise ValueError("object version batch requires a bucket")
+    stored = 0
+    for entry in entries:
+        storage_backend_ref, object_key, version_kind, version_id = (
+            _validate_object_version_entry(
+                entry, parent=parent, bucket=bucket
+            )
+        )
+        row = await conn.fetchrow(
+            """
+            INSERT INTO kb_disposal_object_versions
+                (disposal_id, tenant_id, kb_id, storage_backend_ref, bucket,
+                 object_key, version_kind, object_version_id, phase,
+                 first_seen_generation, last_seen_generation)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', $9, $9)
+            ON CONFLICT (disposal_id, storage_backend_ref, bucket,
+                         object_key, object_version_id)
+            DO UPDATE SET
+                last_seen_generation = GREATEST(
+                    kb_disposal_object_versions.last_seen_generation,
+                    EXCLUDED.last_seen_generation),
+                updated_at = now()
+            WHERE kb_disposal_object_versions.version_kind
+                  = EXCLUDED.version_kind
+            RETURNING id
+            """,
+            parent["id"],
+            _uuid(tenant_id),
+            _uuid(kb_id),
+            storage_backend_ref,
+            bucket,
+            object_key,
+            version_kind,
+            version_id,
+            gen,
+        )
+        if row is None:
+            existing = await conn.fetchrow(
+                """
+                SELECT version_kind
+                  FROM kb_disposal_object_versions
+                 WHERE disposal_id = $1
+                   AND storage_backend_ref = $2
+                   AND bucket = $3
+                   AND object_key = $4
+                   AND object_version_id = $5
+                """,
+                parent["id"],
+                storage_backend_ref,
+                bucket,
+                object_key,
+                version_id,
+            )
+            if existing is None:
+                raise RuntimeError(
+                    "object version row missing after conflict update"
+                )
+            raise ObjectVersionIdentityConflictError(
+                "object version identity conflict for "
+                f"{bucket}/{object_key} version {version_id!r}: stored "
+                f"{existing['version_kind']!r}, observed {version_kind!r}"
+            )
+        stored += 1
+    return stored
+
+
+async def list_pending_object_versions(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    command_id: str,
+    delete_kind: str,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    """List this command's PENDING content or marker versions only.
+
+    ``DELETE_ACKED``/``DELETED``/``BLOCKED`` never re-enter the delete batch;
+    ACKED items wait for a complete VERIFY_DATA/FINAL_SCAN rescan. Ordered
+    by the child row id for stable batches.
+    """
+    kinds = list(_scan_kind_values(delete_kind))
+    await set_tenant_context(conn, tenant_id)
+    rows = await conn.fetch(
+        f"""
+        SELECT {_VERSION_COLUMNS}
+          FROM kb_disposal_object_versions v
+          JOIN kb_disposal_items i ON i.id = v.disposal_id
+         WHERE v.tenant_id = $1 AND v.kb_id = $2
+           AND i.tenant_close_command_id = $3
+           AND i.disposition = 'PURGE'
+           AND v.phase = 'PENDING'
+           AND v.version_kind = ANY($4::text[])
+         ORDER BY v.id ASC
+         LIMIT $5
+        """,
+        _uuid(tenant_id),
+        _uuid(kb_id),
+        _uuid(command_id),
+        kinds,
+        int(limit),
+    )
+    return [dict(row) for row in rows]
+
+
+async def mark_object_version_result_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    command_id: str,
+    row_id: str,
+    expected_phase: str,
+    result: str,
+    last_error: str | None = None,
+) -> dict[str, Any] | None:
+    """Record one external delete result via phase CAS.
+
+    May write only ``DELETE_ACKED`` (delete request processed) or
+    ``BLOCKED`` (real error). It can never write ``DELETED``: absence is
+    only established by a completed VERIFY_DATA/FINAL_SCAN.
+    """
+    if result not in ("DELETE_ACKED", "BLOCKED"):
+        raise ValueError(
+            "object version result must be DELETE_ACKED or BLOCKED"
+        )
+    if result == "BLOCKED" and not last_error:
+        raise ValueError("BLOCKED object version requires last_error")
+    await set_tenant_context(conn, tenant_id)
+    row = await conn.fetchrow(
+        f"""
+        UPDATE kb_disposal_object_versions v
+           SET phase = $5,
+               last_error = $6,
+               updated_at = now()
+          FROM kb_disposal_items i
+         WHERE v.id = $1
+           AND v.disposal_id = i.id
+           AND v.tenant_id = $2 AND v.kb_id = $3
+           AND i.tenant_close_command_id = $4
+           AND i.disposition = 'PURGE'
+           AND v.phase = $7
+         RETURNING {_VERSION_COLUMNS}
+        """,
+        _uuid(row_id),
+        _uuid(tenant_id),
+        _uuid(kb_id),
+        _uuid(command_id),
+        result,
+        last_error,
+        expected_phase,
+    )
+    return dict(row) if row is not None else None
+
+
+async def reset_blocked_object_versions_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    command_id: str,
+    generation: int,
+    delete_kind: str,
+) -> int:
+    """Explicit retry recovery: CAS BLOCKED child rows back to PENDING.
+
+    Called only from the close worker's retry path (not from any list
+    query), so a persistent failure is re-attempted but a BLOCKED row is
+    never silently re-selected by ``list_pending_object_versions``.
+    """
+    kinds = list(_scan_kind_values(delete_kind))
+    gen = int(generation)
+    await set_tenant_context(conn, tenant_id)
+    parent = await _lock_object_scan_parent(
+        conn, tenant_id=tenant_id, kb_id=kb_id, command_id=command_id
+    )
+    if parent is None:
+        raise LookupError("kb_disposal_items row not found for close command")
+    if int(parent.get("object_scan_generation") or 0) != gen:
+        raise StaleObjectScanError(
+            "object scan generation changed before blocked rows were recovered"
+        )
+    status = await conn.execute(
+        """
+        UPDATE kb_disposal_object_versions v
+           SET phase = 'PENDING',
+               updated_at = now()
+          FROM kb_disposal_items i
+         WHERE v.disposal_id = i.id
+           AND v.tenant_id = $1 AND v.kb_id = $2
+           AND i.tenant_close_command_id = $3
+           AND i.disposition = 'PURGE'
+           AND v.phase = 'BLOCKED'
+           AND v.version_kind = ANY($4::text[])
+        """,
+        _uuid(tenant_id),
+        _uuid(kb_id),
+        _uuid(command_id),
+        kinds,
+    )
+    return int(str(status).split()[-1])
+
+
+async def reset_blocked_object_versions_for_command_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    command_id: str,
+) -> int:
+    """Explicit Retry recovery: reset BLOCKED children for the whole command.
+
+    Called only when the original DisposeTenantKB command is explicitly
+    accepted again; the periodic reconciler must not reset BLOCKED rows on
+    every pass. A successful reset does not delete anything: the next scan
+    generation still re-verifies and re-deletes the same persisted identities.
+    """
+    await set_tenant_context(conn, tenant_id)
+    status = await conn.execute(
+        """
+        UPDATE kb_disposal_object_versions v
+           SET phase = 'PENDING',
+               updated_at = now()
+          FROM kb_disposal_items i
+         WHERE v.disposal_id = i.id
+           AND v.tenant_id = $1
+           AND i.tenant_close_command_id = $2
+           AND i.disposition = 'PURGE'
+           AND v.phase = 'BLOCKED'
+        """,
+        _uuid(tenant_id),
+        _uuid(command_id),
+    )
+    return int(str(status).split()[-1])
+
+
+async def complete_object_scan_in_tx(
+    conn: asyncpg.Connection,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    command_id: str,
+    generation: int,
+    scan_kind: str,
+) -> dict[str, Any] | None:
+    """Finish one complete scan generation and persist its absence facts.
+
+    INVENTORY only confirms the list. VERIFY_DATA marks absent content
+    versions DELETED (the kind filter keeps markers for the later marker
+    phase). FINAL_SCAN applies the same absence rule to both kinds. Only a
+    successful VERIFY_DATA/FINAL_SCAN can write DELETED; the scan's
+    ``last_seen_generation`` is what distinguishes "still present" from
+    "verified absent". Complete generation is written in the same
+    transaction. Returns ``None`` when the generation CAS is lost.
+    """
+    if scan_kind not in OBJECT_SCAN_KINDS:
+        raise ValueError(f"invalid object scan kind: {scan_kind!r}")
+    gen = int(generation)
+    if gen <= 0:
+        raise ValueError("object scan generation must be positive")
+    await set_tenant_context(conn, tenant_id)
+    parent = await _lock_object_scan_parent(
+        conn, tenant_id=tenant_id, kb_id=kb_id, command_id=command_id
+    )
+    if parent is None:
+        raise LookupError("kb_disposal_items row not found for close command")
+    if int(parent.get("object_scan_generation") or 0) != gen:
+        return None
+
+    disposal_id = parent["id"]
+    if scan_kind == "VERIFY_DATA":
+        kinds = ["UNVERSIONED", "VERSION"]
+    elif scan_kind == "FINAL_SCAN":
+        kinds = list(OBJECT_VERSION_KINDS)
+    else:
+        kinds = []
+
+    reappeared = 0
+    if kinds:
+        # Verified absence for this generation. Existing DELETED rows keep
+        # their original observation time.
+        await conn.execute(
+            """
+            UPDATE kb_disposal_object_versions
+               SET phase = 'DELETED',
+                   deleted_observed_at = now(),
+                   last_error = NULL,
+                   updated_at = now()
+             WHERE disposal_id = $1
+               AND version_kind = ANY($2::text[])
+               AND last_seen_generation < $3
+               AND phase <> 'DELETED'
+            """,
+            disposal_id,
+            kinds,
+            gen,
+        )
+        # A successful delete request still observed in the complete rescan
+        # must be retried; ACKED never becomes a completion fact by itself.
+        await conn.execute(
+            """
+            UPDATE kb_disposal_object_versions
+               SET phase = 'PENDING',
+                   updated_at = now()
+             WHERE disposal_id = $1
+               AND version_kind = ANY($2::text[])
+               AND phase = 'DELETE_ACKED'
+               AND last_seen_generation = $3
+            """,
+            disposal_id,
+            kinds,
+            gen,
+        )
+        reappeared = int(
+            await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                  FROM kb_disposal_object_versions
+                 WHERE disposal_id = $1
+                   AND phase = 'DELETED'
+                   AND last_seen_generation = $2
+                """,
+                disposal_id,
+                gen,
+            )
+            or 0
+        )
+
+    counts = await conn.fetch(
+        """
+        SELECT version_kind, COUNT(*) AS n
+          FROM kb_disposal_object_versions
+         WHERE disposal_id = $1 AND phase <> 'DELETED'
+         GROUP BY version_kind
+        """,
+        disposal_id,
+    )
+    blocked = int(
+        await conn.fetchval(
+            """
+            SELECT COUNT(*)
+              FROM kb_disposal_object_versions
+             WHERE disposal_id = $1
+               AND phase = 'BLOCKED'
+               AND version_kind = ANY($2::text[])
+            """,
+            disposal_id,
+            kinds,
+        )
+        or 0
+    )
+    blocked_errors = [
+        str(row["last_error"])
+        for row in await conn.fetch(
+            """
+            SELECT last_error
+              FROM kb_disposal_object_versions
+             WHERE disposal_id = $1
+               AND phase = 'BLOCKED'
+               AND version_kind = ANY($2::text[])
+               AND COALESCE(last_error, '') <> ''
+             ORDER BY updated_at DESC
+             LIMIT 5
+            """,
+            disposal_id,
+            kinds,
+        )
+    ]
+    remaining = {
+        str(row["version_kind"]): int(row["n"]) for row in counts
+    }
+    content_remaining = remaining.get("VERSION", 0) + remaining.get(
+        "UNVERSIONED", 0
+    )
+    marker_remaining = remaining.get("DELETE_MARKER", 0)
+
+    complete = False
+    if scan_kind == "INVENTORY":
+        next_phase = "DELETE_DATA"
+    elif scan_kind == "VERIFY_DATA":
+        next_phase = (
+            "DELETE_DATA"
+            if content_remaining > 0 or reappeared > 0
+            else "DELETE_MARKERS"
+        )
+    elif reappeared > 0:
+        if content_remaining > 0:
+            next_phase = "DELETE_DATA"
+        elif marker_remaining > 0:
+            next_phase = "DELETE_MARKERS"
+        else:
+            # Keep the contradictory DELETED identity visible; the worker
+            # reports it instead of silently resurrecting the row.
+            next_phase = "FINAL_SCAN"
+    elif content_remaining > 0:
+        next_phase = "DELETE_DATA"
+    elif marker_remaining > 0:
+        next_phase = "DELETE_MARKERS"
+    else:
+        next_phase = "COMPLETE"
+        complete = True
+
+    updated = await conn.fetchrow(
+        f"""
+        UPDATE kb_disposal_items
+           SET object_scan_complete_generation = $3,
+               object_scan_cursor =
+                   '{{"scope_index": 0, "scope_complete": true}}'::jsonb,
+               object_scan_phase = $4,
+               object_verified_at = CASE
+                   WHEN $5::boolean THEN now()
+                   ELSE object_verified_at
+               END,
+               updated_at = now()
+         WHERE id = $1 AND object_scan_generation = $2
+         RETURNING {_ITEM_COLUMNS}
+        """,
+        disposal_id,
+        gen,
+        gen,
+        next_phase,
+        complete,
+    )
+    if updated is None:
+        return None
+    return {
+        "item": _item_row(updated),
+        "content_remaining": content_remaining,
+        "marker_remaining": marker_remaining,
+        "reappeared": reappeared,
+        "blocked": blocked,
+        "blocked_errors": blocked_errors,
+        "next_phase": next_phase,
+        "complete": complete,
+    }
+
+
 # ── phase updates ───────────────────────────────────────────────────────────
 
 
@@ -906,6 +1571,9 @@ async def observe_disposal(
         str(i.get("catalog_phase")) == "DONE"
         and str(i.get("vector_phase")) == "DONE"
         and str(i.get("object_phase")) == "DONE"
+        # Object completion is only a real fact after the final complete
+        # version scan; an old/current-key-only DONE row must be re-verified.
+        and i.get("object_verified_at") is not None
         for i in items
     )
     unresolved = [

@@ -29,13 +29,12 @@ from app.core.config import settings
 from app.generated.kb.v1 import tenant_lifecycle_pb2 as lp_pb
 from app.generated.kb.v1 import tenant_lifecycle_pb2_grpc as lp_grpc
 from app.object_store import (
-    ObjectStoreError,
     RustfsObjectStore,
     get_default_object_store,
 )
 from app.repositories import kb_disposal as disposal_repo
 from app.repositories import tenant_lifecycle as repo
-from app.services.kb_disposal import KBDisposalService
+from app.services.kb_disposal import KBDisposalService, object_version_scope
 from app.vector_store import (
     MilvusVectorStore,
     VectorStoreError,
@@ -127,35 +126,6 @@ def _result_pb(row: dict[str, Any]) -> lp_pb.TenantComponentResult:
     ):
         result.retry_after_seconds = 30
     return result
-
-
-def _trusted_identity(context: Any, resource_tenant_id: str) -> None:
-    """Allow only governance:tenant-space, pinned to the same target tenant.
-
-    kb-service is plaintext gRPC; this is the same trusted-background-actor
-    convention used by the existing Res tenant-space client. The tenant header
-    must match the request UUID so a trusted caller cannot read/write another
-    tenant's command by guessing its id.
-    """
-    values: dict[str, list[str]] = {}
-    try:
-        for key, value in context.invocation_metadata():
-            values.setdefault(str(key).lower(), []).append(str(value))
-    except Exception:  # noqa: BLE001 — missing metadata is a denial, not a crash
-        values = {}
-    actors = values.get("x-ani-actor", [])
-    tenants = values.get("x-ani-tenant-id", [])
-    if actors != [repo.TRUSTED_TENANT_ACTOR]:
-        context.abort(
-            grpc.StatusCode.PERMISSION_DENIED,
-            "TRUSTED_GOVERNANCE_IDENTITY_REQUIRED",
-        )
-        return
-    if len(tenants) != 1 or tenants[0] != resource_tenant_id:
-        context.abort(
-            grpc.StatusCode.PERMISSION_DENIED,
-            "TRUSTED_TENANT_MISMATCH",
-        )
 
 
 def _abort_for_error(context: Any, exc: Exception) -> None:
@@ -456,16 +426,6 @@ class TenantLifecycleService:
                         # enough to declare a historical target absent.
                         mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
 
-            if self._object_store is not None:
-                try:
-                    names = await self._object_store.list_object_names(
-                        prefix=f"{kb_id}/"
-                    )
-                except ObjectStoreError:
-                    mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
-                else:
-                    asset_count += len(names)
-
         # KB_CREATE targets whose KB row is no longer visible still count as
         # historical assets; never treat a missing catalog row as empty.
         kb_ids = {str(kb["id"]) for kb in kbs}
@@ -517,28 +477,112 @@ class TenantLifecycleService:
             kbs or int(docs_count) > 0 or issues or items or work_requires_upload_bound
         )
 
-        # A versioned bucket leaves noncurrent versions/delete markers that
-        # the current RustFS adapter cannot retire. This is a known capability
-        # gap, not an unknown query result.
-        versioning_unsupported = False
-        if disposition_name == "PURGE" and has_upload_capable_asset:
-            checker = (
-                getattr(self._object_store, "bucket_versioning_state", None)
-                if self._object_store is not None
-                else None
+        # Complete version inventory of every trusted original KB scope.
+        # An Enabled/Suspended bucket is only a storage mode: the retirement
+        # adapter now enumerates and deletes exact versions/markers, so the
+        # old "bucket versioning state = unsupported" rejection is gone.
+        # This precheck stays read-only (no command/parent/child/generation
+        # writes) and reports unknown on any enumeration/completeness error.
+        version_retirement_capability_missing = False
+        found_object_versions = False
+        delete_capable = True
+        if self._object_store is not None:
+            bucket = getattr(self._object_store, "bucket", None)
+            current_backend = disposal_repo.object_backend_ref()
+            enumerator = getattr(
+                self._object_store, "iter_owned_object_versions", None
             )
-            if checker is None:
+            delete_capable = callable(
+                getattr(
+                    self._object_store, "delete_owned_object_version", None
+                )
+            )
+            if enumerator is None:
+                # Cannot prove the scope empty without a complete inventory.
+                version_retirement_capability_missing = True
+            elif (
+                not isinstance(bucket, str)
+                or not bucket
+                or disposal_repo.object_backend_bucket() != bucket
+            ):
                 mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
             else:
-                try:
-                    versioning = str(await checker())
-                except Exception:  # noqa: BLE001 — capability query unknown
-                    mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
-                else:
-                    if versioning in ("Enabled", "Suspended"):
-                        versioning_unsupported = True
-                    elif versioning != "Off":
+                scopes: dict[str, str] = {}
+                for kb in kbs:
+                    kb_id = str(kb["id"])
+                    scopes[kb_id] = f"{kb_id}/"
+                for work in works:
+                    if str(work.get("kind") or "") != "KB_CREATE":
+                        continue
+                    kb_id = str(work.get("kb_id") or "")
+                    if not kb_id:
+                        continue
+                    # A create confirmed cancelled/absent without exposing a
+                    # collection or upload gets no invented object history.
+                    if (
+                        str(work.get("create_outcome") or "") == "ABSENT"
+                        or str(work.get("create_stage") or "")
+                        == "CANCELLED_BEFORE_CREATE"
+                    ):
+                        continue
+                    scopes.setdefault(kb_id, f"{kb_id}/")
+                for issue in issues:
+                    kb_id = str(issue.get("kb_id") or "")
+                    if kb_id:
+                        scopes.setdefault(kb_id, f"{kb_id}/")
+                for item in items:
+                    kb_id = str(item.get("kb_id") or "")
+                    if not kb_id:
                         mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                        continue
+                    item_backend = str(item.get("storage_backend_ref") or "")
+                    if item_backend and item_backend != current_backend:
+                        # The persisted target belongs to another verified
+                        # deployment mapping; this process cannot prove it.
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                        continue
+                    prefix = str(item.get("object_prefix") or f"{kb_id}/")
+                    if prefix != f"{kb_id}/":
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                        continue
+                    scopes.setdefault(kb_id, prefix)
+
+                for kb_id, prefix in scopes.items():
+                    try:
+                        scope = object_version_scope(
+                            tenant_id=resource_tenant_id,
+                            kb_id=kb_id,
+                            storage_backend_ref=current_backend,
+                            bucket=bucket,
+                            object_prefix=prefix,
+                        )
+                    except ValueError:
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                        continue
+                    logical_keys: set[str] = set()
+                    try:
+                        async for (
+                            _bucket,
+                            object_key,
+                            _version_kind,
+                            _object_version_id,
+                        ) in enumerator(scope):
+                            logical_keys.add(object_key)
+                    except Exception:  # noqa: BLE001 — owner enumeration unknown
+                        logger.exception(
+                            "tenant lifecycle: object version inventory failed "
+                            "for tenant=%s kb=%s",
+                            resource_tenant_id,
+                            kb_id,
+                        )
+                        mark_unknown(repo.ORIGINAL_TARGET_UNKNOWN)
+                    else:
+                        # asset_count stays the logical asset count: several
+                        # versions under one key are one object, while a
+                        # marker-only key is never counted as empty.
+                        asset_count += len(logical_keys)
+                        if logical_keys:
+                            found_object_versions = True
 
         if unknown:
             return lp_pb.CheckTenantKBDispositionResponse(
@@ -548,7 +592,13 @@ class TenantLifecycleService:
                 unknown=True,
                 checked_at=_ts(checked_at),
             )
-        if versioning_unsupported:
+        if (
+            (
+                version_retirement_capability_missing
+                or (found_object_versions and not delete_capable)
+            )
+            and disposition_name == "PURGE"
+        ):
             return lp_pb.CheckTenantKBDispositionResponse(
                 supported=False,
                 reason_code=(
@@ -653,14 +703,18 @@ class TenantLifecycleService:
                 )
                 if repo.command_is_terminal(accepted):
                     return _result_pb(accepted)
-        # S3-KB-DATA: the real catalog/vector/object disposal core. It loads
-        # the frozen close command/fence/disposition from the database; the
-        # request itself cannot supply or replace them.
-        result = await self._disposal.process(
-            tenant_id=str(normalized["tenant_id"]),
-            command_id=str(accepted["command_id"]),
-        )
-        return _result_pb(result or accepted)
+                # An explicit DisposeTenantKB retry is the only path allowed to
+                # return BLOCKED object-version rows to PENDING. The periodic
+                # reconciler must not reset them on every pass.
+                await disposal_repo.reset_blocked_object_versions_for_command_in_tx(
+                    conn,
+                    tenant_id=str(normalized["tenant_id"]),
+                    command_id=str(accepted["command_id"]),
+                )
+        # The RPC only accepts/reads the frozen command. The periodic
+        # reconciler continues the catalog/vector/object disposal after the
+        # Governance budget and across process restarts.
+        return _result_pb(accepted)
 
     async def reconcile_disposals(self) -> int:
         """Advance accepted DisposeTenantKB commands on the periodic worker."""
@@ -987,7 +1041,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
         return _run_async(coro)
 
     def CheckTenantKBDisposition(self, request, context):
-        _trusted_identity(context, str(request.resource_tenant_id or ""))
         try:
             return self._run(
                 self._service.check_disposition(
@@ -1007,7 +1060,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
 
     def FenceTenantKB(self, request, context):
         command = request.command
-        _trusted_identity(context, str(command.resource_tenant_id or ""))
         try:
             return self._run(self._service.fence_command(command))
         except Exception as exc:  # noqa: BLE001
@@ -1016,7 +1068,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
 
     def DrainTenantKB(self, request, context):
         command = request.command
-        _trusted_identity(context, str(command.resource_tenant_id or ""))
         try:
             return self._run(self._service.drain_command(command))
         except Exception as exc:  # noqa: BLE001
@@ -1025,7 +1076,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
 
     def DisposeTenantKB(self, request, context):
         command = request.command
-        _trusted_identity(context, str(command.resource_tenant_id or ""))
         try:
             return self._run(self._service.dispose_command(command))
         except Exception as exc:  # noqa: BLE001
@@ -1033,7 +1083,6 @@ class TenantKBLifecycleServicer(lp_grpc.TenantKBLifecycleServiceServicer):
             raise
 
     def GetComponentCommand(self, request, context):
-        _trusted_identity(context, str(request.resource_tenant_id or ""))
         try:
             return self._run(
                 self._service.get_command(

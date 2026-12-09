@@ -3,10 +3,9 @@
 # 注入（见 secrets.yaml.template）。kb-service 与 rag-engine 部署在同一命名
 # 空间（示例 ani-platform，按现场调整；命名与镜像名/既有部署约定一致）。
 #
-# S3-KB-CONTROL 强制前提：启用 KB lifecycle 前必须同时应用
-# deploy/kubernetes/kb-networkpolicy.yaml.template（gRPC 只允许 ani-system 的
-# governance Pod；HTTP 只允许 ani-system），并按 README 第 5 节验证。未部署
-# 或 CNI 不执行 NetworkPolicy 时不得启用 KB lifecycle。
+# kb-service 的 gRPC 50053 使用入站 mTLS：服务端证书/私钥和客户端 CA 由
+# ani-kb-grpc-server-tls Secret 提供；仅信任的 Governance 客户端证书可调用
+# 生命周期五方法，普通 KBService 仍按原业务语义工作。
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,6 +15,10 @@ data:
   LOG_LEVEL: INFO
   # kb-service gRPC 业务端口
   GRPC_PORT: "50053"
+  # 入站 mTLS：三项必须完整可读；缺失时服务启动失败，不能退回明文。
+  KB_GRPC_TLS_CA_FILE: "/etc/ani-kb-tls/ca.crt"
+  KB_GRPC_TLS_CERT_FILE: "/etc/ani-kb-tls/tls.crt"
+  KB_GRPC_TLS_KEY_FILE: "/etc/ani-kb-tls/tls.key"
   # 无状态 rag-engine（Parse/Embed/Generate/GenerateStream）
   RAG_ENGINE_GRPC_ADDR: "__KB_RAG_ENGINE_ADDR__"
   # 向量库 Milvus（kb 自管 collection；凭据见 Secret）
@@ -203,6 +206,10 @@ spec:
             - name: ani-inference-tls
               mountPath: /etc/ani-inference-tls
               readOnly: true
+            # 入站 mTLS 服务端证书/私钥与客户端 CA（KB_GRPC_TLS_* 指向）。
+            - name: ani-kb-grpc-tls
+              mountPath: /etc/ani-kb-tls
+              readOnly: true
       volumes:
         - name: ani-ca
           secret:
@@ -210,6 +217,16 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
+        - name: ani-kb-grpc-tls
+          secret:
+            secretName: ani-kb-grpc-server-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
         - name: ani-inference-tls
           secret:
             secretName: ani-kb-inference-tls

@@ -82,7 +82,7 @@
 - KB 管理知识库、文档、解析产物、检索和多轮会话。业务入口为 `kb.v1.KBService` gRPC，Governance 提供对外 REST 并完成身份鉴权。KB 按受信的 `tenant_id` 隔离数据，直接使用 Milvus 和 S3 兼容对象存储。文档上传沿用预签名 PUT、客户端直传和 `CompleteDocumentUpload` 幂等登记及派发解析。
 - KB 和同仓 `rag-engine/` 使用 Python 3.11，分别在各自目录以 `python main.py` 启动。KB RPC 位于 `app/api/grpc_server.py`，业务编排在 `app/services/`，运行时 SQL 在 `app/repositories/`，数据库迁移在 `migrations/`。gRPC 与 Uvicorn 后台任务各自使用所在事件循环的客户端和连接池。
 - KB 通过 NATS JetStream 和事务性 outbox 派发解析、重建任务，调用 rag-engine 解析、嵌入和生成。推理端点通过 `inference.v1.InferenceServiceManager/ResolveInternalEndpoint`，按租户和推理服务版本 UUID 解析。`/readyz` 由数据库、outbox 派发器及 gRPC 服务决定，其他依赖的可用性单独上报。
-- KB 通过 `kb.v1.TenantKBLifecycleService` 提供租户空间关闭的预检、冻结、排空和处置。部署用 NetworkPolicy 将 KB gRPC 入站限制为 Governance，出站 Inference gRPC 使用 mTLS。
+- KB 通过 `kb.v1.TenantKBLifecycleService` 提供租户空间关闭的预检、冻结、排空和处置。gRPC 入站使用 mTLS，生命周期五方法由服务端按 Governance 证书身份和租户绑定精确授权；出站 Inference gRPC 使用 mTLS。
 
 ### 生成、构建与部署
 

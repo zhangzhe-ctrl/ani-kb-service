@@ -55,6 +55,9 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# End-of-stream marker for the sync minio iterator bridged through to_thread.
+_VERSION_STREAM_END = object()
+
 
 class ObjectStoreError(Exception):
     """直连 RustFS 操作失败（minio SDK 异常的统一包装）。"""
@@ -339,6 +342,139 @@ class RustfsObjectStore:
             return str(status)
         return "Off"
 
+    # ── 生命周期：受管对象版本清退（UB-04）────────────────────────────
+
+    async def iter_owned_object_versions(
+        self, scope: dict[str, Any]
+    ):
+        """Stream the complete version inventory of one trusted KB scope.
+
+        ``scope`` is built from the original trusted sources (KB row /
+        persisted KB_CREATE target / upload issue / disposal parent) and
+        carries ``tenant_id``, ``kb_id``, ``storage_backend_ref``, ``bucket``
+        and ``object_prefix``. The method never accepts an arbitrary bucket
+        or prefix from a caller: the bucket must be this client's bucket and
+        the prefix must be the original ``{kb_id}/`` range. Every returned
+        key is checked to still be inside that range.
+
+        Uses the pinned ``minio==7.2.15`` ``list_objects(recursive=True,
+        include_version=True)`` iterator. The SDK performs the
+        key-marker/version-id-marker pagination internally; this adapter
+        only bridges each ``next()`` through ``asyncio.to_thread`` so the
+        stream stays lazy. A pagination/protocol error is raised (wrapped
+        with the SDK cause) instead of being treated as a complete empty
+        listing.
+
+        Yields ``(bucket, object_key, version_kind, object_version_id)``
+        where ``version_kind`` is ``UNVERSIONED`` (empty version id),
+        ``VERSION`` (including the literal S3 ``null`` version id) or
+        ``DELETE_MARKER``.
+        """
+        bucket, prefix = self._version_scope_parts(scope)
+        client = self._get_internal_client()
+        try:
+            iterator = await asyncio.to_thread(
+                _iter_version_entries, client, bucket, prefix
+            )
+        except Exception as exc:
+            raise ObjectStoreError(
+                f"list versions {bucket}/{prefix} failed: {exc}"
+            ) from exc
+        while True:
+            try:
+                entry = await asyncio.to_thread(_next_version_entry, iterator)
+            except Exception as exc:
+                if isinstance(exc, ObjectStoreError):
+                    raise
+                raise ObjectStoreError(
+                    f"list versions {bucket}/{prefix} failed: {exc}"
+                ) from exc
+            if entry is _VERSION_STREAM_END:
+                return
+            yield entry
+
+    async def delete_owned_object_version(self, ref: dict[str, Any]) -> bool:
+        """Delete exactly one persisted object version/marker identity.
+
+        ``ref`` is the persisted child identity (tenant, KB, backend ref,
+        bucket, key, version kind and version id). The adapter re-checks it
+        against this client and the original ``{kb_id}/`` range so a caller
+        cannot turn a version delete into a current-key delete in another
+        bucket/prefix.
+
+        ``VERSION``/``DELETE_MARKER`` are always deleted with the exact
+        ``version_id`` (including the literal ``null``); only ``UNVERSIONED``
+        uses the plain no-version delete. Errors stay ``ObjectStoreError``
+        so the worker records a real failure instead of success.
+        """
+        tenant_id, kb_id, backend_ref, bucket, key, kind, version_id = (
+            _validate_owned_version_ref(ref)
+        )
+        if bucket != self._bucket:
+            raise ValueError(
+                f"object version bucket {bucket!r} does not match the "
+                f"configured bucket {self._bucket!r}"
+            )
+        client = self._get_internal_client()
+        try:
+            if kind == "UNVERSIONED":
+                versioning = await asyncio.to_thread(
+                    client.get_bucket_versioning, bucket
+                )
+                status = str(getattr(versioning, "status", "") or "").strip()
+                if status:
+                    raise ObjectStoreError(
+                        f"bucket versioning changed to {status}; refusing an "
+                        "unversioned delete"
+                    )
+                await asyncio.to_thread(
+                    client.remove_object, bucket, key
+                )
+            else:
+                await asyncio.to_thread(
+                    client.remove_object, bucket, key, version_id=version_id
+                )
+        except ObjectStoreError:
+            raise
+        except Exception as exc:
+            raise ObjectStoreError(
+                f"remove {bucket}/{key} version={version_id or '-'} failed: {exc}"
+            ) from exc
+        return True
+
+    def _version_scope_parts(self, scope: dict[str, Any]) -> tuple[str, str]:
+        """Validate a trusted version scope and return (bucket, prefix)."""
+        if not isinstance(scope, dict):
+            raise ValueError("object version scope must be a mapping")
+        tenant_id = str(scope.get("tenant_id") or "").strip()
+        kb_id = str(scope.get("kb_id") or "").strip()
+        backend_ref = str(scope.get("storage_backend_ref") or "").strip()
+        bucket = str(scope.get("bucket") or "").strip()
+        prefix = str(scope.get("object_prefix") or "")
+        if not tenant_id or not kb_id or not backend_ref or not bucket:
+            raise ValueError(
+                "object version scope requires tenant_id, kb_id, "
+                "storage_backend_ref and bucket"
+            )
+        expected_prefix = f"{kb_id}/"
+        if prefix != expected_prefix:
+            raise ValueError(
+                f"object version scope prefix {prefix!r} is not the original "
+                f"KB range {expected_prefix!r}"
+            )
+        backend_bucket = _bucket_from_backend_ref(backend_ref)
+        if backend_bucket != bucket:
+            raise ValueError(
+                f"storage_backend_ref {backend_ref!r} does not match bucket "
+                f"{bucket!r}"
+            )
+        if bucket != self._bucket:
+            raise ValueError(
+                f"object version bucket {bucket!r} does not match the "
+                f"configured bucket {self._bucket!r}"
+            )
+        return bucket, prefix
+
     # ── 生命周期：删除清理（ADR §D1-删除）─────────────────────────────
 
     async def remove_object(self, *, key: str) -> bool:
@@ -393,6 +529,119 @@ def _is_no_such_key(exc: Exception) -> bool:
     from minio.error import S3Error
 
     return isinstance(exc, S3Error) and getattr(exc, "code", None) == "NoSuchKey"
+
+
+def _iter_version_entries(
+    client: Any, bucket: str, prefix: str
+):
+    """Sync streaming adapter over ``list_objects(include_version=True)``.
+
+    Runs inside a thread; the SDK iterator performs the complete
+    key-marker/version-id-marker pagination itself. Every key is checked
+    against the original KB prefix and every delete marker must carry its
+    own version id (a marker without an identity cannot be deleted safely).
+    Exceptions (SDK or the checks below) propagate to the async wrapper.
+    """
+    for obj in client.list_objects(
+        bucket, prefix=prefix, recursive=True, include_version=True
+    ):
+        key = getattr(obj, "object_name", None)
+        if not isinstance(key, str) or not key:
+            raise ObjectStoreError(
+                f"list versions {bucket}/{prefix} returned an object "
+                "without a key"
+            )
+        if not key.startswith(prefix):
+            raise ObjectStoreError(
+                f"list versions {bucket}/{prefix} returned key {key!r} "
+                "outside the owned prefix"
+            )
+        raw_version_id = getattr(obj, "version_id", None)
+        version_id = "" if raw_version_id is None else str(raw_version_id)
+        if getattr(obj, "is_delete_marker", False):
+            if not version_id:
+                raise ObjectStoreError(
+                    f"delete marker {key!r} has no version id"
+                )
+            kind = "DELETE_MARKER"
+        elif version_id:
+            kind = "VERSION"
+        else:
+            kind = "UNVERSIONED"
+        yield bucket, key, kind, version_id
+
+
+def _next_version_entry(iterator: Any) -> Any:
+    """One ``next()`` of the sync SDK iterator, run via to_thread.
+
+    Returns ``_VERSION_STREAM_END`` after EOF. Any SDK/pagination exception
+    is raised unchanged so the async wrapper can surface it (never an empty
+    inventory).
+    """
+    return next(iterator, _VERSION_STREAM_END)
+
+
+def _bucket_from_backend_ref(backend_ref: str) -> str | None:
+    """Parse the bucket out of ``rustfs:{bucket}:{endpoint}``.
+
+    The endpoint may contain colons (host:port), so only the first two
+    fields are split. Returns ``None`` for an unrecognised ref so callers
+    report an unknown capability instead of guessing.
+    """
+    prefix = "rustfs:"
+    if not backend_ref.startswith(prefix):
+        return None
+    bucket, sep, _endpoint = backend_ref[len(prefix):].partition(":")
+    return bucket if sep and bucket else None
+
+
+def _validate_owned_version_ref(
+    ref: dict[str, Any],
+) -> tuple[str, str, str, str, str, str, str]:
+    """Validate one persisted child identity before deleting it.
+
+    Returns ``(tenant_id, kb_id, storage_backend_ref, bucket, object_key,
+    version_kind, object_version_id)``. The key must remain inside the
+    original ``{kb_id}/`` range and the version-kind/version-id pair must be
+    one of the three fixed shapes.
+    """
+    if not isinstance(ref, dict):
+        raise ValueError("object version ref must be a mapping")
+    tenant_id = str(ref.get("tenant_id") or "").strip()
+    kb_id = str(ref.get("kb_id") or "").strip()
+    backend_ref = str(ref.get("storage_backend_ref") or "").strip()
+    bucket = str(ref.get("bucket") or "").strip()
+    key = ref.get("object_key")
+    version_kind = str(ref.get("version_kind") or "")
+    raw_version_id = ref.get("object_version_id")
+    version_id = "" if raw_version_id is None else str(raw_version_id)
+    if not tenant_id or not kb_id or not backend_ref or not bucket:
+        raise ValueError(
+            "object version ref requires tenant_id, kb_id, "
+            "storage_backend_ref and bucket"
+        )
+    if not isinstance(key, str) or not key:
+        raise ValueError("object version ref requires a non-empty object_key")
+    if not key.startswith(f"{kb_id}/"):
+        raise ValueError(
+            f"object key {key!r} is outside the original KB range {kb_id}/"
+        )
+    if _bucket_from_backend_ref(backend_ref) != bucket:
+        raise ValueError(
+            f"storage_backend_ref {backend_ref!r} does not match bucket "
+            f"{bucket!r}"
+        )
+    if version_kind == "UNVERSIONED":
+        if version_id:
+            raise ValueError("UNVERSIONED must not carry an object_version_id")
+    elif version_kind in ("VERSION", "DELETE_MARKER"):
+        if not version_id:
+            raise ValueError(
+                f"{version_kind} requires a non-empty object_version_id"
+            )
+    else:
+        raise ValueError(f"invalid object version kind: {version_kind!r}")
+    return tenant_id, kb_id, backend_ref, bucket, key, version_kind, version_id
 
 
 # 进程级单例（懒构造，构造无 IO；多租户共享 bucket，租户隔离由

@@ -7,6 +7,7 @@ does not replace the lifecycle repository functions under test.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import uuid
@@ -20,6 +21,7 @@ sys.path.insert(0, _SERVICE_ROOT)
 sys.path.insert(0, os.path.join(_SERVICE_ROOT, "app", "generated"))
 
 from app.api.grpc_server import KBServiceServicer, _vector_store_name
+from app.core.config import settings
 from app.generated.kb.v1 import kb_service_pb2 as kb_pb
 from app.object_store import ObjectStoreError
 from app.repositories import audit as audit_repo
@@ -100,15 +102,112 @@ class _VectorStore:
 
 
 class _ObjectStore:
+    """In-memory versioned object store fake.
+
+    ``versions`` is the authoritative inventory as dicts with
+    ``key``/``kind``/``version_id``. Enumeration filters by the trusted
+    ``object_prefix``; deletes match the exact (key, kind, version_id) and
+    only remove that entry, so a shared bucket with another KB prefix stays
+    untouched.
+    """
+
+    bucket = settings.rustfs_bucket
+
     def __init__(
-        self, *, names=None, versioning="Off", fail_remove=0, events=None
+        self,
+        *,
+        versions=None,
+        names=None,
+        versioning="Off",
+        fail_remove=0,
+        events=None,
+        fail_keys=None,
+        enumerate_fail_after=None,
+        added_before_scan=None,
+        cancel_after_delete=0,
+        never_delete=False,
     ):
+        self.versions = [dict(v) for v in (versions or [])]
         self.names = list(names or [])
         self.versioning = versioning
         self.fail_remove = fail_remove
         self.prefixes: list[str] = []
         self.removes: list[str] = []
         self.events = events if events is not None else []
+        self.scopes: list[dict] = []
+        self.delete_calls: list[dict] = []
+        self._fail_keys = set(fail_keys or [])
+        self.enumerate_fail_after = enumerate_fail_after
+        self.cancel_after_delete = int(cancel_after_delete or 0)
+        self.never_delete = never_delete
+        self.scan_count = 0
+        # {scan_number: [(key, kind, version_id)]} re-injected right before
+        # that scan's first item (used to simulate a deleted version
+        # reappearing during the final scan).
+        self.added_before_scan = dict(added_before_scan or {})
+
+    async def iter_owned_object_versions(self, scope):
+        self.scopes.append(dict(scope))
+        self.scan_count += 1
+        for entry in self.added_before_scan.get(self.scan_count, []):
+            if not any(
+                v["key"] == entry[0]
+                and v["kind"] == entry[1]
+                and v["version_id"] == entry[2]
+                for v in self.versions
+            ):
+                self.versions.append(
+                    {"key": entry[0], "kind": entry[1], "version_id": entry[2]}
+                )
+        prefix = scope["object_prefix"]
+        emitted = 0
+        for entry in list(self.versions):
+            if not entry["key"].startswith(prefix):
+                continue
+            if (
+                self.enumerate_fail_after is not None
+                and emitted >= self.enumerate_fail_after
+            ):
+                raise ObjectStoreError("object version pagination interrupted")
+            yield (
+                settings.rustfs_bucket,
+                entry["key"],
+                entry["kind"],
+                entry["version_id"],
+            )
+            emitted += 1
+
+    async def delete_owned_object_version(self, ref):
+        self.delete_calls.append(dict(ref))
+        self.events.append(
+            f"delete:{ref['object_key']}:{ref['version_kind']}:"
+            f"{ref['object_version_id']}"
+        )
+        if self.fail_remove:
+            self.fail_remove -= 1
+            raise ObjectStoreError("object version removal failed")
+        if ref["object_key"] in self._fail_keys:
+            raise ObjectStoreError("object version removal failed")
+        if self.never_delete:
+            # The API accepted the delete but the version is still visible on
+            # the next complete rescan (eventual visibility / wrong backend).
+            return True
+        before = len(self.versions)
+        self.versions = [
+            v
+            for v in self.versions
+            if not (
+                v["key"] == ref["object_key"]
+                and v["kind"] == ref["version_kind"]
+                and str(v["version_id"]) == str(ref["object_version_id"])
+            )
+        ]
+        if self.cancel_after_delete:
+            # The external delete was accepted but the worker died before it
+            # could persist DELETE_ACKED.
+            self.cancel_after_delete -= 1
+            raise asyncio.CancelledError()
+        return len(self.versions) != before
 
     async def bucket_versioning_state(self):
         return self.versioning
@@ -214,6 +313,11 @@ def _item(**overrides):
         "catalog_phase": "PENDING",
         "vector_phase": "PENDING",
         "object_phase": "PENDING",
+        "object_scan_phase": "INVENTORY",
+        "object_scan_generation": 0,
+        "object_scan_complete_generation": 0,
+        "object_scan_cursor": {},
+        "object_verified_at": None,
         "source_snapshot": {},
         "last_error": None,
         "result_ref": None,
@@ -249,11 +353,47 @@ def _state(**overrides):
         "issues": [],
         "docs": 0,
         "items": {},
+        # (kb_id, backend, bucket, key, version_id) -> child row
+        "versions": {},
+        "upsert_batches": [],
+        "pending_list_calls": [],
         "sessions": [],
         "events": [],
     }
     state.update(overrides)
     return state
+
+
+def _version_key(kb_id, backend, bucket, key, version_id):
+    return (str(kb_id), str(backend), str(bucket), str(key), str(version_id))
+
+
+def _v(key, kind="VERSION", version_id="v1"):
+    return {"key": key, "kind": kind, "version_id": version_id}
+
+
+async def _explicit_retry(service, *, tenant_id=TENANT_ID, command_id=COMMAND_ID):
+    """Simulate the explicit DisposeTenantKB retry path (not the reconciler)."""
+    await disposal_repo.reset_blocked_object_versions_for_command_in_tx(
+        None, tenant_id=tenant_id, command_id=command_id
+    )
+
+
+async def _process_to_terminal(service, *, max_calls=8, tenant_id=TENANT_ID,
+                               command_id=COMMAND_ID):
+    """Advance the close worker until it stops making retryable progress."""
+    result = None
+    for _ in range(max_calls):
+        result = await service.process(
+            tenant_id=tenant_id, command_id=command_id
+        )
+        if result is None:
+            return result
+        if result["phase"] in ("SUCCEEDED", "REVIEW", "CANCELLED", "TERMINATED"):
+            break
+        if not result.get("retryable", True):
+            break
+    return result
 
 
 def _install_fakes(monkeypatch, state) -> None:
@@ -510,12 +650,290 @@ def _install_fakes(monkeypatch, state) -> None:
         item["last_error"] = last_error
         return dict(item)
 
+    # ── managed object-version journal (mirrors repository semantics) ──
+
+    def _parent(kb_id, command_id=None):
+        item = state["items"].get(str(kb_id))
+        if item is None:
+            return None
+        if str(item.get("disposition") or "PURGE") != "PURGE":
+            return None
+        if command_id is not None and str(
+            item.get("tenant_close_command_id") or ""
+        ) != str(command_id):
+            return None
+        return item
+
+    def _kinds(delete_kind):
+        if delete_kind == "DATA":
+            return ("UNVERSIONED", "VERSION")
+        if delete_kind == "MARKER":
+            return ("DELETE_MARKER",)
+        raise ValueError(delete_kind)
+
+    async def begin_scan(
+        conn, *, tenant_id, kb_id, command_id, expected_generation, scan_kind
+    ):
+        item = _parent(kb_id, command_id)
+        if item is None:
+            return None
+        if int(item.get("object_scan_generation") or 0) != int(
+            expected_generation
+        ):
+            return None
+        item["object_scan_generation"] = int(expected_generation) + 1
+        item["object_scan_phase"] = scan_kind
+        item["object_scan_cursor"] = {
+            "scope_index": 0,
+            "scope_complete": False,
+        }
+        item["object_verified_at"] = None
+        item["object_phase"] = "RUNNING"
+        item["last_error"] = None
+        return dict(item)
+
+    async def upsert_versions(
+        conn, *, tenant_id, kb_id, command_id, generation, entries
+    ):
+        item = _parent(kb_id, command_id)
+        if item is None:
+            raise LookupError("parent missing")
+        if int(item.get("object_scan_generation") or 0) != int(generation):
+            raise disposal_repo.StaleObjectScanError("stale generation")
+        if len(entries) > 100:
+            raise ValueError("at most 100")
+        state["upsert_batches"].append(len(entries))
+        for entry in entries:
+            key = _version_key(
+                kb_id,
+                entry["storage_backend_ref"],
+                entry["bucket"],
+                entry["object_key"],
+                entry["object_version_id"],
+            )
+            existing = state["versions"].get(key)
+            if existing is not None:
+                if existing["version_kind"] != entry["version_kind"]:
+                    raise disposal_repo.ObjectVersionIdentityConflictError(
+                        "kind conflict"
+                    )
+                existing["last_seen_generation"] = max(
+                    int(existing["last_seen_generation"]), int(generation)
+                )
+                continue
+            state["versions"][key] = {
+                "id": str(uuid.uuid4()),
+                "disposal_id": item["id"],
+                "tenant_id": tenant_id,
+                "kb_id": kb_id,
+                "storage_backend_ref": entry["storage_backend_ref"],
+                "bucket": entry["bucket"],
+                "object_key": entry["object_key"],
+                "version_kind": entry["version_kind"],
+                "object_version_id": entry["object_version_id"],
+                "phase": "PENDING",
+                "first_seen_generation": int(generation),
+                "last_seen_generation": int(generation),
+                "last_error": None,
+                "deleted_observed_at": None,
+            }
+        return len(entries)
+
+    async def list_pending(
+        conn, *, tenant_id, kb_id, command_id, delete_kind, limit=100
+    ):
+        if _parent(kb_id, command_id) is None:
+            return []
+        kinds = _kinds(delete_kind)
+        rows = [
+            dict(row)
+            for row in state["versions"].values()
+            if str(row["kb_id"]) == str(kb_id)
+            and row["version_kind"] in kinds
+            and row["phase"] == "PENDING"
+        ]
+        rows.sort(key=lambda row: row["id"])
+        rows = rows[: int(limit)]
+        state["pending_list_calls"].append([row["id"] for row in rows])
+        return rows
+
+    async def mark_version_result(
+        conn,
+        *,
+        tenant_id,
+        kb_id,
+        command_id,
+        row_id,
+        expected_phase,
+        result,
+        last_error=None,
+    ):
+        if result not in ("DELETE_ACKED", "BLOCKED"):
+            raise ValueError("invalid result")
+        if _parent(kb_id, command_id) is None:
+            return None
+        for row in state["versions"].values():
+            if (
+                row["id"] == str(row_id)
+                and str(row["kb_id"]) == str(kb_id)
+                and row["phase"] == expected_phase
+            ):
+                row["phase"] = result
+                row["last_error"] = last_error
+                return dict(row)
+        return None
+
+    async def reset_blocked(
+        conn, *, tenant_id, kb_id, command_id, generation, delete_kind
+    ):
+        item = _parent(kb_id, command_id)
+        if item is None:
+            raise LookupError("parent missing")
+        if int(item.get("object_scan_generation") or 0) != int(generation):
+            raise disposal_repo.StaleObjectScanError("stale generation")
+        kinds = _kinds(delete_kind)
+        count = 0
+        for row in state["versions"].values():
+            if (
+                str(row["kb_id"]) == str(kb_id)
+                and row["version_kind"] in kinds
+                and row["phase"] == "BLOCKED"
+            ):
+                row["phase"] = "PENDING"
+                count += 1
+        return count
+
+    async def reset_blocked_for_command(conn, *, tenant_id, command_id):
+        count = 0
+        for row in state["versions"].values():
+            if row["phase"] == "BLOCKED":
+                row["phase"] = "PENDING"
+                count += 1
+        return count
+
+    async def complete_scan(
+        conn, *, tenant_id, kb_id, command_id, generation, scan_kind
+    ):
+        item = _parent(kb_id, command_id)
+        if item is None:
+            raise LookupError("parent missing")
+        gen = int(generation)
+        if int(item.get("object_scan_generation") or 0) != gen:
+            return None
+        rows = [
+            row
+            for row in state["versions"].values()
+            if str(row["kb_id"]) == str(kb_id)
+        ]
+        if scan_kind == "VERIFY_DATA":
+            kinds = ("UNVERSIONED", "VERSION")
+        elif scan_kind == "FINAL_SCAN":
+            kinds = ("UNVERSIONED", "VERSION", "DELETE_MARKER")
+        else:
+            kinds = ()
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            if row["version_kind"] not in kinds:
+                continue
+            if (
+                int(row["last_seen_generation"]) < gen
+                and row["phase"] != "DELETED"
+            ):
+                row["phase"] = "DELETED"
+                row["deleted_observed_at"] = now
+                row["last_error"] = None
+            if (
+                row["phase"] == "DELETE_ACKED"
+                and int(row["last_seen_generation"]) == gen
+            ):
+                row["phase"] = "PENDING"
+        reappeared = (
+            sum(
+                1
+                for row in rows
+                if row["phase"] == "DELETED"
+                and int(row["last_seen_generation"]) == gen
+            )
+            if kinds
+            else 0
+        )
+        content_remaining = sum(
+            1
+            for row in rows
+            if row["version_kind"] in ("UNVERSIONED", "VERSION")
+            and row["phase"] != "DELETED"
+        )
+        marker_remaining = sum(
+            1
+            for row in rows
+            if row["version_kind"] == "DELETE_MARKER"
+            and row["phase"] != "DELETED"
+        )
+        blocked_rows = (
+            [
+                row
+                for row in rows
+                if row["phase"] == "BLOCKED"
+                and row["version_kind"] in kinds
+            ]
+            if kinds
+            else []
+        )
+        blocked = len(blocked_rows)
+        blocked_errors = [
+            row.get("last_error")
+            for row in blocked_rows
+            if row.get("last_error")
+        ]
+        complete = False
+        if scan_kind == "INVENTORY":
+            next_phase = "DELETE_DATA"
+        elif scan_kind == "VERIFY_DATA":
+            next_phase = (
+                "DELETE_DATA"
+                if content_remaining or reappeared
+                else "DELETE_MARKERS"
+            )
+        elif reappeared:
+            if content_remaining:
+                next_phase = "DELETE_DATA"
+            elif marker_remaining:
+                next_phase = "DELETE_MARKERS"
+            else:
+                next_phase = "FINAL_SCAN"
+        elif content_remaining:
+            next_phase = "DELETE_DATA"
+        elif marker_remaining:
+            next_phase = "DELETE_MARKERS"
+        else:
+            next_phase = "COMPLETE"
+            complete = True
+        item["object_scan_complete_generation"] = gen
+        item["object_scan_cursor"] = {
+            "scope_index": 0,
+            "scope_complete": True,
+        }
+        item["object_scan_phase"] = next_phase
+        if complete:
+            item["object_verified_at"] = now
+        return {
+            "item": dict(item),
+            "content_remaining": content_remaining,
+            "marker_remaining": marker_remaining,
+            "reappeared": reappeared,
+            "blocked": blocked,
+            "blocked_errors": blocked_errors,
+            "next_phase": next_phase,
+            "complete": complete,
+        }
+
     async def observe(conn, *, tenant_id, command_id):
         items = await list_items(conn, tenant_id=tenant_id, command_id=command_id)
         all_done = bool(items) and all(
             i["catalog_phase"] == "DONE"
             and i["vector_phase"] == "DONE"
             and i["object_phase"] == "DONE"
+            and i.get("object_verified_at") is not None
             for i in items
         )
         unresolved = [
@@ -602,6 +1020,27 @@ def _install_fakes(monkeypatch, state) -> None:
     monkeypatch.setattr(
         disposal_repo, "mark_item_unresolved_in_tx", mark_item_unresolved
     )
+    monkeypatch.setattr(disposal_repo, "begin_object_scan_in_tx", begin_scan)
+    monkeypatch.setattr(
+        disposal_repo, "upsert_object_version_items_in_tx", upsert_versions
+    )
+    monkeypatch.setattr(
+        disposal_repo, "list_pending_object_versions", list_pending
+    )
+    monkeypatch.setattr(
+        disposal_repo, "mark_object_version_result_in_tx", mark_version_result
+    )
+    monkeypatch.setattr(
+        disposal_repo, "reset_blocked_object_versions_in_tx", reset_blocked
+    )
+    monkeypatch.setattr(
+        disposal_repo,
+        "reset_blocked_object_versions_for_command_in_tx",
+        reset_blocked_for_command,
+    )
+    monkeypatch.setattr(
+        disposal_repo, "complete_object_scan_in_tx", complete_scan
+    )
     monkeypatch.setattr(disposal_repo, "observe_disposal", observe)
 
 
@@ -649,6 +1088,281 @@ def test_migration_017_declares_disposal_journal():
     assert "GRANT SELECT, INSERT, UPDATE, DELETE ON kb_disposal_items TO ani_app" in sql
 
 
+def test_version_scan_journal_migration_declares_expected_shape():
+    migration = os.path.join(
+        _SERVICE_ROOT, "migrations", "20261208123000_kb_disposal_object_versions.sql"
+    )
+    with open(migration, encoding="utf-8") as sql_file:
+        sql = sql_file.read()
+    for column in (
+        "object_scan_phase",
+        "object_scan_generation",
+        "object_scan_complete_generation",
+        "object_scan_cursor",
+        "object_verified_at",
+    ):
+        assert column in sql
+    assert "CREATE TABLE IF NOT EXISTS kb_disposal_object_versions" in sql
+    for column in (
+        "disposal_id",
+        "tenant_id",
+        "kb_id",
+        "storage_backend_ref",
+        "bucket",
+        "object_key",
+        "version_kind",
+        "object_version_id",
+        "phase",
+        "first_seen_generation",
+        "last_seen_generation",
+        "last_error",
+        "deleted_observed_at",
+    ):
+        assert column in sql
+    assert (
+        "UNIQUE (disposal_id, storage_backend_ref, bucket, object_key,\n"
+        "                object_version_id)"
+    ) in sql
+    assert "ON DELETE RESTRICT" in sql
+    assert "CHECK (phase <> 'DELETED' OR deleted_observed_at IS NOT NULL)" in sql
+    assert "idx_kb_disposal_object_versions_pending" in sql
+    assert (
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON "
+        "kb_disposal_object_versions TO ani_app"
+    ) in sql
+
+
+class _VersionScanConn:
+    """Minimal asyncpg-like conn for object-version repository SQL tests."""
+
+    def __init__(self, *, parent=None, insert_row=None, existing_kind=None,
+                 status="UPDATE 0"):
+        self.calls: list[tuple[str, tuple]] = []
+        self._parent = parent
+        self._insert_row = insert_row
+        self._existing_kind = existing_kind
+        self._status = status
+
+    async def fetchrow(self, sql, *args):
+        self.calls.append((sql, args))
+        if "FROM kb_disposal_items" in sql and "FOR UPDATE" in sql:
+            return dict(self._parent) if self._parent is not None else None
+        if "INSERT INTO kb_disposal_object_versions" in sql:
+            return self._insert_row
+        if "SELECT version_kind" in sql:
+            if self._existing_kind is None:
+                return None
+            return {"version_kind": self._existing_kind}
+        if "UPDATE kb_disposal_items" in sql:
+            row = dict(self._parent or {})
+            row["object_scan_phase"] = args[3] if len(args) > 3 else None
+            row["object_verified_at"] = (
+                datetime.now(timezone.utc) if len(args) > 4 and args[4] else None
+            )
+            return row
+        return None
+
+    async def fetch(self, sql, *args):
+        self.calls.append((sql, args))
+        return []
+
+    async def fetchval(self, sql, *args):
+        self.calls.append((sql, args))
+        return 0
+
+    async def execute(self, sql, *args):
+        self.calls.append((sql, args))
+        return self._status
+
+
+def _scan_parent(**overrides):
+    parent = {
+        "id": str(uuid.uuid4()),
+        "tenant_id": TENANT_ID,
+        "kb_id": KB_ID,
+        "tenant_close_command_id": COMMAND_ID,
+        "storage_backend_ref": disposal_repo.object_backend_ref(),
+        "object_prefix": f"{KB_ID}/",
+        "disposition": "PURGE",
+        "object_scan_generation": 1,
+        "object_scan_complete_generation": 0,
+        "object_scan_phase": "INVENTORY",
+        "object_verified_at": None,
+    }
+    parent.update(overrides)
+    return parent
+
+
+@pytest.mark.asyncio
+async def test_begin_object_scan_is_generation_cas_and_resets_cursor():
+    conn = _VersionScanConn()
+    await disposal_repo.begin_object_scan_in_tx(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        expected_generation=3,
+        scan_kind="VERIFY_DATA",
+    )
+    sql, args = conn.calls[0]
+    assert "object_scan_generation = object_scan_generation + 1" in sql
+    assert "AND object_scan_generation = $5" in sql
+    assert "tenant_close_command_id = $3" in sql
+    assert "disposition = 'PURGE'" in sql
+    assert "scope_complete\": false" in sql
+    assert args[-1] == 3
+    assert args[3] == "VERIFY_DATA"
+
+
+@pytest.mark.asyncio
+async def test_upsert_object_versions_rejects_batch_over_100():
+    conn = _VersionScanConn(parent=_scan_parent())
+    with pytest.raises(ValueError, match="at most 100"):
+        await disposal_repo.upsert_object_version_items_in_tx(
+            conn,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            command_id=COMMAND_ID,
+            generation=1,
+            entries=[{}] * 101,
+        )
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+async def test_upsert_object_versions_detects_kind_conflict():
+    parent = _scan_parent()
+    conn = _VersionScanConn(parent=parent, existing_kind="DELETE_MARKER")
+    with pytest.raises(
+        disposal_repo.ObjectVersionIdentityConflictError,
+        match="identity conflict",
+    ):
+        await disposal_repo.upsert_object_version_items_in_tx(
+            conn,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            command_id=COMMAND_ID,
+            generation=1,
+            entries=[
+                {
+                    "storage_backend_ref": parent["storage_backend_ref"],
+                    "bucket": "ani-kb-docs",
+                    "object_key": f"{KB_ID}/doc",
+                    "version_kind": "VERSION",
+                    "object_version_id": "v1",
+                }
+            ],
+        )
+    insert_sql, _ = next(
+        (sql, args)
+        for sql, args in conn.calls
+        if "INSERT INTO kb_disposal_object_versions" in sql
+    )
+    assert "ON CONFLICT (disposal_id, storage_backend_ref, bucket," in insert_sql
+    assert "version_kind" in insert_sql
+    assert "GREATEST(" in insert_sql
+
+
+@pytest.mark.asyncio
+async def test_list_pending_object_versions_selects_only_pending_kind():
+    conn = _VersionScanConn()
+    await disposal_repo.list_pending_object_versions(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        delete_kind="DATA",
+    )
+    sql, args = conn.calls[0]
+    assert "v.phase = 'PENDING'" in sql
+    assert "DELETE_ACKED" not in sql
+    assert "DELETED" not in sql
+    assert "BLOCKED" not in sql
+    assert args[-2] == ["UNVERSIONED", "VERSION"]
+
+    await disposal_repo.list_pending_object_versions(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        delete_kind="MARKER",
+    )
+    sql, args = conn.calls[1]
+    assert args[-2] == ["DELETE_MARKER"]
+
+
+@pytest.mark.asyncio
+async def test_mark_object_version_result_cannot_write_deleted():
+    conn = _VersionScanConn()
+    with pytest.raises(ValueError, match="DELETE_ACKED or BLOCKED"):
+        await disposal_repo.mark_object_version_result_in_tx(
+            conn,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            command_id=COMMAND_ID,
+            row_id=str(uuid.uuid4()),
+            expected_phase="PENDING",
+            result="DELETED",
+        )
+    assert conn.calls == []
+
+
+@pytest.mark.asyncio
+async def test_complete_verify_marks_only_content_deleted_and_requires_marker_phase():
+    parent = _scan_parent(object_scan_generation=2)
+    conn = _VersionScanConn(parent=parent)
+    result = await disposal_repo.complete_object_scan_in_tx(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        generation=2,
+        scan_kind="VERIFY_DATA",
+    )
+    assert result is not None
+    assert result["next_phase"] == "DELETE_MARKERS"
+    assert result["complete"] is False
+    delete_sql, delete_args = next(
+        (sql, args)
+        for sql, args in conn.calls
+        if "SET phase = 'DELETED'" in sql
+    )
+    assert "version_kind = ANY($2::text[])" in delete_sql
+    assert "last_seen_generation < $3" in delete_sql
+    assert delete_args[1] == ["UNVERSIONED", "VERSION"]
+    assert "DELETE_MARKER" not in delete_args[1]
+    update_sql, update_args = next(
+        (sql, args)
+        for sql, args in conn.calls
+        if "UPDATE kb_disposal_items" in sql
+    )
+    assert update_args[-1] is False  # not complete / no verified_at yet
+
+
+@pytest.mark.asyncio
+async def test_complete_final_scan_sets_verified_at_only_when_empty():
+    parent = _scan_parent(object_scan_generation=4)
+    conn = _VersionScanConn(parent=parent)
+    result = await disposal_repo.complete_object_scan_in_tx(
+        conn,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        command_id=COMMAND_ID,
+        generation=4,
+        scan_kind="FINAL_SCAN",
+    )
+    assert result is not None
+    assert result["next_phase"] == "COMPLETE"
+    assert result["complete"] is True
+    update_sql, update_args = next(
+        (sql, args)
+        for sql, args in conn.calls
+        if "UPDATE kb_disposal_items" in sql
+    )
+    assert "object_verified_at = CASE" in update_sql
+    assert update_args[-1] is True
+
+
 @pytest.mark.asyncio
 async def test_ordinary_delete_phase_update_cannot_override_close_adoption():
     """The guard makes a late ordinary-Delete best-effort update a no-op once
@@ -679,12 +1393,16 @@ async def test_purge_retires_catalog_vectors_and_objects(monkeypatch):
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=True, events=state["events"])
     obj = _ObjectStore(
-        names=[f"{KB_ID}/doc", f"{KB_ID}/doc/images/1.png"],
+        versions=[
+            _v(f"{KB_ID}/doc", "VERSION", "v1"),
+            _v(f"{KB_ID}/doc", "UNVERSIONED", ""),
+            _v(f"{KB_ID}/doc/images/1.png", "VERSION", "v2"),
+        ],
         events=state["events"],
     )
     service = _service(vector, obj)
 
-    result = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    result = await _process_to_terminal(service)
 
     assert result["phase"] == "SUCCEEDED"
     assert result["effect"] == "RETIRED"
@@ -693,10 +1411,31 @@ async def test_purge_retires_catalog_vectors_and_objects(monkeypatch):
     assert item["catalog_phase"] == "DONE"
     assert item["vector_phase"] == "DONE"
     assert item["object_phase"] == "DONE"
+    assert item["object_scan_phase"] == "COMPLETE"
+    assert item["object_verified_at"] is not None
+    assert (
+        item["object_scan_complete_generation"]
+        == item["object_scan_generation"]
+        == 3
+    )
     assert vector.drops == [COLLECTION]
-    assert obj.removes == [f"{KB_ID}/"]
-    # Catalog target is persisted before Milvus/object deletion.
-    assert state["events"] == ["reserve", "catalog", f"drop:{COLLECTION}", f"remove:{KB_ID}/"]
+    assert {
+        (call["object_key"], call["version_kind"], call["object_version_id"])
+        for call in obj.delete_calls
+    } == {
+        (f"{KB_ID}/doc", "VERSION", "v1"),
+        (f"{KB_ID}/doc", "UNVERSIONED", ""),
+        (f"{KB_ID}/doc/images/1.png", "VERSION", "v2"),
+    }
+    assert obj.versions == []
+    # The catalog target and collection are handled before any version delete.
+    first_delete = next(
+        i
+        for i, event in enumerate(state["events"])
+        if event.startswith("delete:")
+    )
+    assert state["events"].index("catalog") < first_delete
+    assert state["events"].index(f"drop:{COLLECTION}") < first_delete
 
 
 @pytest.mark.asyncio
@@ -706,7 +1445,7 @@ async def test_vector_failure_keeps_command_blocked_and_resumes_same_target(
     state = _state()
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=True, fail_drop=1)
-    obj = _ObjectStore(names=[])
+    obj = _ObjectStore(versions=[_v(f"{KB_ID}/doc")])
     service = _service(vector, obj)
 
     first = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
@@ -719,7 +1458,7 @@ async def test_vector_failure_keeps_command_blocked_and_resumes_same_target(
     persisted_target = item["vector_store_id"]
     assert persisted_target == COLLECTION
 
-    second = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    second = await _process_to_terminal(service)
     assert second["phase"] == "SUCCEEDED"
     assert second["effect"] == "RETIRED"
     assert vector.drops == [COLLECTION, COLLECTION]
@@ -729,43 +1468,425 @@ async def test_vector_failure_keeps_command_blocked_and_resumes_same_target(
 
 
 @pytest.mark.asyncio
-async def test_object_failure_keeps_prefix_and_resumes(monkeypatch):
+async def test_object_failure_keeps_version_identity_and_resumes(monkeypatch):
     state = _state()
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=True)
     obj = _ObjectStore(
-        names=[f"{KB_ID}/a", f"{KB_ID}/b"], fail_remove=1
+        versions=[_v(f"{KB_ID}/a", "VERSION", "va"),
+                  _v(f"{KB_ID}/b", "VERSION", "vb")],
+        fail_remove=1,
     )
     service = _service(vector, obj)
 
     first = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
     assert first["phase"] == "BLOCKED"
     assert first["reason_code"] == disposal_repo.OBJECT_DISPOSAL_FAILED
-    assert state["items"][KB_ID]["object_phase"] == "BLOCKED"
+    item = state["items"][KB_ID]
+    assert item["object_phase"] == "BLOCKED"
+    blocked = [
+        row for row in state["versions"].values() if row["phase"] == "BLOCKED"
+    ]
+    assert len(blocked) == 1
+    assert blocked[0]["version_kind"] == "VERSION"
+    # The failed version identity is retained, not replaced by a current key.
+    retained = (blocked[0]["object_key"], blocked[0]["object_version_id"])
 
-    second = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    # The periodic reconciler must not reset the BLOCKED identity by itself.
+    def retained_attempts():
+        return sum(
+            1 for call in obj.delete_calls
+            if (call["object_key"], call["object_version_id"]) == retained
+        )
+    attempts_before = retained_attempts()
+    still = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    assert still["phase"] == "BLOCKED"
+    assert still["reason_code"] == disposal_repo.OBJECT_DISPOSAL_FAILED
+    assert "object version removal failed" in state["items"][KB_ID]["last_error"]
+    assert retained_attempts() == attempts_before
+
+    await _explicit_retry(service)
+    second = await _process_to_terminal(service)
     assert second["phase"] == "SUCCEEDED"
-    assert obj.prefixes == [f"{KB_ID}/", f"{KB_ID}/"]
+    attempted = [
+        (call["object_key"], call["object_version_id"])
+        for call in obj.delete_calls
+    ]
+    assert attempted.count(retained) == 2  # failed once, retried once
+    assert len(attempted) == 3
+    assert obj.versions == []
     assert state["items"][KB_ID]["object_phase"] == "DONE"
+    assert state["items"][KB_ID]["object_verified_at"] is not None
 
 
 @pytest.mark.asyncio
-async def test_versioned_bucket_blocks_without_delete(monkeypatch):
+async def test_versioned_bucket_retires_versions_and_markers(monkeypatch):
+    """O15 execution side: Enabled no longer blocks; exact version ids are
+    deleted and the parent completes only after the final empty scan."""
     state = _state()
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=True)
-    obj = _ObjectStore(names=[f"{KB_ID}/a"], versioning="Enabled")
+    obj = _ObjectStore(
+        versions=[
+            _v(f"{KB_ID}/doc", "VERSION", "v1"),
+            _v(f"{KB_ID}/doc", "VERSION", "v2"),
+            _v(f"{KB_ID}/doc", "DELETE_MARKER", "dm1"),
+        ],
+        versioning="Enabled",
+    )
     service = _service(vector, obj)
 
+    result = await _process_to_terminal(service)
+
+    assert result["phase"] == "SUCCEEDED"
+    assert result["effect"] == "RETIRED"
+    item = state["items"][KB_ID]
+    assert item["object_phase"] == "DONE"
+    assert item["object_verified_at"] is not None
+    assert {
+        (call["version_kind"], call["object_version_id"])
+        for call in obj.delete_calls
+    } == {
+        ("VERSION", "v1"),
+        ("VERSION", "v2"),
+        ("DELETE_MARKER", "dm1"),
+    }
+    assert obj.versions == []
+
+
+@pytest.mark.asyncio
+async def test_marker_only_bucket_is_non_empty_and_completes(monkeypatch):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    vector = _VectorStore(present=True)
+    obj = _ObjectStore(
+        versions=[_v(f"{KB_ID}/doc", "DELETE_MARKER", "dm1")],
+        versioning="Suspended",
+    )
+    service = _service(vector, obj)
+
+    result = await _process_to_terminal(service)
+
+    assert result["phase"] == "SUCCEEDED"
+    assert result["effect"] == "RETIRED"
+    assert [call["version_kind"] for call in obj.delete_calls] == [
+        "DELETE_MARKER"
+    ]
+    assert state["items"][KB_ID]["object_verified_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_same_key_150_versions_all_registered_and_deleted(monkeypatch):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    obj = _ObjectStore(
+        versions=[
+            _v(f"{KB_ID}/same-key", "VERSION", f"v{i:03d}")
+            for i in range(150)
+        ]
+        + [
+            _v(f"{KB_ID}/same-key", "DELETE_MARKER", "dm1"),
+            _v(f"{KB_ID}/same-key", "DELETE_MARKER", "dm2"),
+        ]
+    )
+    service = _service(_VectorStore(present=True), obj)
+
+    result = await _process_to_terminal(service)
+
+    assert result["phase"] == "SUCCEEDED"
+    rows = list(state["versions"].values())
+    assert len(rows) == 152
+    assert all(row["phase"] == "DELETED" for row in rows)
+    assert all(row["first_seen_generation"] > 0 for row in rows)
+    assert len(obj.delete_calls) == 152
+    # The inventory itself is persisted in <=100 batches; no single giant
+    # transaction/list conversion.
+    assert state["upsert_batches"][0] == 100
+    assert max(state["upsert_batches"]) <= 100
+    assert obj.versions == []
+    assert {
+        call["version_kind"] for call in obj.delete_calls
+    } == {"VERSION", "DELETE_MARKER"}
+
+
+@pytest.mark.asyncio
+async def test_acked_first_batch_is_not_reselected(monkeypatch):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    obj = _ObjectStore(
+        versions=[
+            _v(f"{KB_ID}/same-key", "VERSION", f"v{i:03d}")
+            for i in range(150)
+        ]
+    )
+    service = _service(_VectorStore(present=True), obj)
+
+    result = await _process_to_terminal(service)
+
+    assert result["phase"] == "SUCCEEDED"
+    first, second = state["pending_list_calls"][:2]
+    assert len(first) == 100
+    assert len(second) == 50
+    assert set(first).isdisjoint(second)
+    # Every physical version was deleted exactly once; ACKED rows never
+    # re-enter a delete batch.
+    assert len(obj.delete_calls) == 150
+    attempted = [
+        (call["object_key"], call["object_version_id"])
+        for call in obj.delete_calls
+    ]
+    assert len(set(attempted)) == 150
+
+
+@pytest.mark.asyncio
+async def test_enumeration_interruption_restarts_full_scope_in_new_generation(
+    monkeypatch,
+):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    versions = [
+        _v(f"{KB_ID}/same-key", "VERSION", f"v{i:03d}") for i in range(150)
+    ]
+    obj = _ObjectStore(versions=versions, enumerate_fail_after=120)
+    service = _service(_VectorStore(present=True), obj)
+
+    first = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+
+    assert first["phase"] == "BLOCKED"
+    assert first["reason_code"] == disposal_repo.OBJECT_DISPOSAL_FAILED
+    item = state["items"][KB_ID]
+    assert item["object_scan_generation"] == 1
+    assert item["object_scan_complete_generation"] == 0
+    assert item["object_scan_phase"] == "INVENTORY"
+    assert len(state["versions"]) == 100  # first short batch committed
+    assert all(
+        row["last_seen_generation"] == 1
+        for row in state["versions"].values()
+    )
+    assert len(obj.delete_calls) == 0
+
+    obj.enumerate_fail_after = None
+    result = await _process_to_terminal(service)
+
+    assert result["phase"] == "SUCCEEDED"
+    assert state["items"][KB_ID]["object_scan_generation"] >= 2
+    assert (
+        state["items"][KB_ID]["object_scan_complete_generation"]
+        == state["items"][KB_ID]["object_scan_generation"]
+    )
+    assert len(state["versions"]) == 150
+    assert all(
+        row["phase"] == "DELETED"
+        and row["last_seen_generation"] >= 2
+        for row in state["versions"].values()
+    )
+    # New generation re-listed from the range start (not a saved last key).
+    assert obj.scan_count >= 3
+    assert len(obj.delete_calls) == 150
+
+
+@pytest.mark.asyncio
+async def test_content_delete_failure_does_not_delete_markers(monkeypatch):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    content_key = f"{KB_ID}/content"
+    marker_key = f"{KB_ID}/marker"
+    obj = _ObjectStore(
+        versions=[
+            _v(content_key, "VERSION", "v1"),
+            _v(marker_key, "DELETE_MARKER", "dm1"),
+        ],
+        fail_keys={content_key},
+    )
+    service = _service(_VectorStore(present=True), obj)
+
+    first = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+
+    assert first["phase"] == "BLOCKED"
+    assert first["reason_code"] == disposal_repo.OBJECT_DISPOSAL_FAILED
+    assert state["items"][KB_ID]["object_phase"] == "BLOCKED"
+    assert {
+        (call["object_key"], call["version_kind"])
+        for call in obj.delete_calls
+    } == {(content_key, "VERSION")}
+    assert not [
+        row
+        for row in state["versions"].values()
+        if row["version_kind"] == "DELETE_MARKER"
+        and row["phase"] != "PENDING"
+    ]
+
+    obj._fail_keys = set()
+    # The periodic reconciler must not reset the BLOCKED content identity.
+    def content_attempts():
+        return sum(
+            1 for call in obj.delete_calls
+            if call["object_key"] == content_key
+            and call["version_kind"] == "VERSION"
+        )
+    attempts_before = content_attempts()
+    still = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    assert still["phase"] in ("BLOCKED", "RUNNING")
+    assert content_attempts() == attempts_before
+
+    await _explicit_retry(service)
+    result = await _process_to_terminal(service)
+
+    assert result["phase"] == "SUCCEEDED"
+    calls = [
+        (call["object_key"], call["version_kind"])
+        for call in obj.delete_calls
+    ]
+    assert calls.index((content_key, "VERSION")) < calls.index(
+        (marker_key, "DELETE_MARKER")
+    )
+    assert obj.versions == []
+
+
+@pytest.mark.asyncio
+async def test_external_delete_accepted_then_worker_dies_recovers_by_rescan(
+    monkeypatch,
+):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    key = f"{KB_ID}/doc"
+    obj = _ObjectStore(
+        versions=[_v(key, "VERSION", "v1")], cancel_after_delete=1
+    )
+    service = _service(_VectorStore(present=True), obj)
+
+    with pytest.raises(asyncio.CancelledError):
+        await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+
+    # The external delete succeeded but the process died before ACK was
+    # persisted; the child keeps its exact identity as PENDING.
+    row = next(iter(state["versions"].values()))
+    assert row["phase"] == "PENDING"
+    assert row["object_version_id"] == "v1"
+    assert obj.versions == []
+
+    result = await _process_to_terminal(service)
+
+    assert result["phase"] == "SUCCEEDED"
+    row = next(iter(state["versions"].values()))
+    assert row["phase"] == "DELETED"
+    assert row["deleted_observed_at"] is not None
+    assert state["items"][KB_ID]["object_verified_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_deleted_version_reappearing_blocks_completion(monkeypatch):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    key = f"{KB_ID}/doc"
+    obj = _ObjectStore(
+        versions=[_v(key, "VERSION", "v1")],
+        # The third complete scan is FINAL_SCAN; re-observing an already
+        # DELETED identity must not silently resurrect it.
+        added_before_scan={3: [(key, "VERSION", "v1")]},
+    )
+    service = _service(_VectorStore(present=True), obj)
+
+    first = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    assert first["phase"] == "RUNNING"
     result = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
 
     assert result["phase"] == "BLOCKED"
-    assert result["reason_code"] == (
-        disposal_repo.OBJECT_VERSION_RETIREMENT_UNSUPPORTED
+    assert result["reason_code"] == disposal_repo.OBJECT_DISPOSAL_FAILED
+    item = state["items"][KB_ID]
+    assert "reappeared" in item["last_error"]
+    assert item["object_phase"] == "BLOCKED"
+    assert item["object_verified_at"] is None
+    row = next(iter(state["versions"].values()))
+    assert row["phase"] == "DELETED"
+    assert row["last_seen_generation"] == item["object_scan_generation"]
+
+
+@pytest.mark.asyncio
+async def test_acked_content_still_present_next_rescan_keeps_blocking_markers(
+    monkeypatch,
+):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    content_key = f"{KB_ID}/content"
+    marker_key = f"{KB_ID}/marker"
+    obj = _ObjectStore(
+        versions=[
+            _v(content_key, "VERSION", "v1"),
+            _v(marker_key, "DELETE_MARKER", "dm1"),
+        ],
+        never_delete=True,
     )
-    assert result["retryable"] is False
-    assert obj.removes == []
-    assert state["items"][KB_ID]["object_phase"] == "BLOCKED"
+    service = _service(_VectorStore(present=True), obj)
+
+    result = None
+    for _ in range(3):
+        result = await service.process(
+            tenant_id=TENANT_ID, command_id=COMMAND_ID
+        )
+
+    # The delete API "succeeded" but the complete VERIFY_DATA scan still sees
+    # the content; ACKED must go back to PENDING, the parent stays unfinished
+    # and no marker delete is ever issued.
+    assert result["phase"] == "RUNNING"
+    item = state["items"][KB_ID]
+    assert item["object_phase"] != "DONE"
+    assert item["object_verified_at"] is None
+    assert item["object_scan_phase"] in ("DELETE_DATA",)
+    assert {
+        (call["object_key"], call["version_kind"])
+        for call in obj.delete_calls
+    } == {(content_key, "VERSION")}
+    content = next(
+        row
+        for row in state["versions"].values()
+        if row["version_kind"] == "VERSION"
+    )
+    assert content["phase"] == "PENDING"
+    marker = next(
+        row
+        for row in state["versions"].values()
+        if row["version_kind"] == "DELETE_MARKER"
+    )
+    assert marker["phase"] == "PENDING"
+
+
+@pytest.mark.asyncio
+async def test_final_scan_new_version_is_registered_and_retired(monkeypatch):
+    state = _state()
+    _install_fakes(monkeypatch, state)
+    late_key = f"{KB_ID}/late-version"
+    obj = _ObjectStore(
+        versions=[_v(f"{KB_ID}/doc", "VERSION", "v1")],
+        # A complete FINAL_SCAN discovers an object that was not in the
+        # inventory; it must re-enter the persistent retirement flow.
+        added_before_scan={3: [(late_key, "VERSION", "late1")]},
+    )
+    service = _service(_VectorStore(present=True), obj)
+
+    first = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    assert first["phase"] == "RUNNING"
+    second = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    assert second["phase"] == "RUNNING"
+    item = state["items"][KB_ID]
+    assert item["object_scan_phase"] == "DELETE_DATA"
+    late = next(
+        row
+        for row in state["versions"].values()
+        if row["object_key"] == late_key
+    )
+    assert late["phase"] == "PENDING"
+
+    result = await _process_to_terminal(service)
+
+    assert result["phase"] == "SUCCEEDED"
+    assert any(
+        call["object_key"] == late_key
+        and call["object_version_id"] == "late1"
+        for call in obj.delete_calls
+    )
+    assert obj.versions == []
+    assert state["items"][KB_ID]["object_verified_at"] is not None
 
 
 # ── RETAIN / retention ──────────────────────────────────────────────────────
@@ -877,16 +1998,19 @@ async def test_legacy_missing_target_present_is_verified_and_disposed(monkeypatc
     state = _state(kbs={KB_ID: _kb_row(vector_store_id=None)})
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=True)
-    obj = _ObjectStore()
+    obj = _ObjectStore(versions=[_v(f"{KB_ID}/legacy-doc")])
     service = _service(vector, obj)
 
-    result = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    result = await _process_to_terminal(service)
 
     assert result["phase"] == "SUCCEEDED"
     item = state["items"][KB_ID]
     assert item["vector_identity_source"] == "VERIFIED_LEGACY"
     assert item["vector_store_id"] == _vector_store_name(KB_ID)
     assert vector.drops == [_vector_store_name(KB_ID)]
+    assert [call["object_key"] for call in obj.delete_calls] == [
+        f"{KB_ID}/legacy-doc"
+    ]
 
 
 @pytest.mark.asyncio
@@ -937,17 +2061,19 @@ async def test_work_present_target_recovers_missing_vector_store_id(monkeypatch)
     )
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=True)
-    obj = _ObjectStore()
+    obj = _ObjectStore(versions=[_v(f"{KB_ID}/doc", "VERSION", "v1")])
     service = _service(vector, obj)
 
-    result = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    result = await _process_to_terminal(service)
 
     assert result["phase"] == "SUCCEEDED"
     item = state["items"][KB_ID]
     assert item["vector_identity_source"] == "KB_CREATE"
     assert item["vector_store_id"] == COLLECTION
     assert vector.drops == [COLLECTION]
-    assert obj.removes == [f"{KB_ID}/"]
+    assert [call["object_key"] for call in obj.delete_calls] == [
+        f"{KB_ID}/doc"
+    ]
 
 
 @pytest.mark.asyncio
@@ -966,14 +2092,30 @@ async def test_kb_name_reuse_scopes_cleanup_to_original_kb_id(monkeypatch):
     )
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=True)
-    obj = _ObjectStore(names=[f"{KB_ID}/old", f"{NEW_KB_ID}/new"])
+    obj = _ObjectStore(
+        versions=[
+            _v(f"{KB_ID}/old", "VERSION", "v1"),
+            _v(f"{NEW_KB_ID}/new", "VERSION", "v2"),
+            # Same key text under a different tenant/KB prefix must never be
+            # selected by either KB's scope.
+            _v("99999999-9999-9999-9999-999999999999/other", "VERSION", "v3"),
+        ]
+    )
     service = _service(vector, obj)
 
-    result = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    result = await _process_to_terminal(service)
 
     assert result["phase"] == "SUCCEEDED"
     assert set(vector.drops) == {COLLECTION, new_collection}
-    assert set(obj.removes) == {f"{KB_ID}/", f"{NEW_KB_ID}/"}
+    assert {
+        (call["kb_id"], call["object_key"]) for call in obj.delete_calls
+    } == {
+        (KB_ID, f"{KB_ID}/old"),
+        (NEW_KB_ID, f"{NEW_KB_ID}/new"),
+    }
+    assert [v["key"] for v in obj.versions] == [
+        "99999999-9999-9999-9999-999999999999/other"
+    ]
     assert state["items"][KB_ID]["vector_store_id"] == COLLECTION
     assert state["items"][NEW_KB_ID]["vector_store_id"] == new_collection
 
@@ -1014,7 +2156,7 @@ async def test_cancelled_original_create_is_none_confirmed(monkeypatch):
     vector = _VectorStore(present=False)
     service = _service(vector, _ObjectStore())
 
-    result = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    result = await _process_to_terminal(service)
 
     assert result["phase"] == "SUCCEEDED"
     item = state["items"][KB_ID]
@@ -1048,10 +2190,10 @@ async def test_ordinary_intended_target_is_cleared_when_create_cancelled(
     )
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=False)
-    obj = _ObjectStore(names=[f"{KB_ID}/unuploaded"])
+    obj = _ObjectStore(versions=[_v(f"{KB_ID}/unuploaded", "VERSION", "v1")])
     service = _service(vector, obj)
 
-    result = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    result = await _process_to_terminal(service)
 
     assert result["phase"] == "SUCCEEDED"
     item = state["items"][KB_ID]
@@ -1059,7 +2201,9 @@ async def test_ordinary_intended_target_is_cleared_when_create_cancelled(
     assert item["vector_create_outcome"] == "ABSENT"
     assert item["vector_identity_source"] == "NONE_CONFIRMED"
     assert vector.drops == []
-    assert obj.removes == [f"{KB_ID}/"]
+    assert [call["object_key"] for call in obj.delete_calls] == [
+        f"{KB_ID}/unuploaded"
+    ]
 
 
 # ── ordinary Delete adoption / repeat ───────────────────────────────────────
@@ -1077,10 +2221,10 @@ async def test_close_adopts_ordinary_delete_item_and_reverifies_external_sides(
     state = _state(items={KB_ID: existing})
     _install_fakes(monkeypatch, state)
     vector = _VectorStore(present=True)
-    obj = _ObjectStore(names=[f"{KB_ID}/late-doc"])
+    obj = _ObjectStore(versions=[_v(f"{KB_ID}/late-doc", "VERSION", "v1")])
     service = _service(vector, obj)
 
-    result = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
+    result = await _process_to_terminal(service)
 
     assert result["phase"] == "SUCCEEDED"
     assert state["items"][KB_ID]["tenant_close_command_id"] == COMMAND_ID
@@ -1089,7 +2233,9 @@ async def test_close_adopts_ordinary_delete_item_and_reverifies_external_sides(
     snapshot = state["items"][KB_ID]["source_snapshot"]
     assert snapshot["ordinary_delete_result"]["vector_phase"] == "DONE"
     assert vector.drops == [COLLECTION]
-    assert obj.removes == [f"{KB_ID}/"]
+    assert [call["object_key"] for call in obj.delete_calls] == [
+        f"{KB_ID}/late-doc"
+    ]
     assert "catalog" not in state["events"]
 
 

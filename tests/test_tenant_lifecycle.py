@@ -10,11 +10,9 @@ import json
 import os
 import sys
 import uuid
-from concurrent import futures
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-import grpc
 import pytest
 
 _SERVICE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -27,14 +25,10 @@ from app.consumers.rebuild_consumer import RebuildConsumer
 from app.core.config import settings
 from app.generated.kb.v1 import kb_service_pb2 as kb_pb
 from app.generated.kb.v1 import tenant_lifecycle_pb2 as lp_pb
-from app.generated.kb.v1 import tenant_lifecycle_pb2_grpc as lp_grpc
 from app.outbox.dispatcher import OutboxDispatcher
 from app.repositories import kb_disposal as disposal_repo
 from app.repositories import tenant_lifecycle as repo
-from app.services.tenant_lifecycle import (
-    TenantKBLifecycleServicer,
-    TenantLifecycleService,
-)
+from app.services.tenant_lifecycle import TenantLifecycleService
 
 TENANT_ID = "11111111-1111-1111-1111-111111111111"
 OTHER_TENANT = "99999999-9999-9999-9999-999999999999"
@@ -126,11 +120,28 @@ class _FakeVectorStore:
 
 class _FakeObjectStore:
     presign_ttl_seconds = 900
+    bucket = settings.rustfs_bucket
 
-    def __init__(self, names=None, versioning="Off"):
+    def __init__(self, entries=None, names=None, versioning="Off", fail=False):
+        # entries: iterable of (bucket, object_key, version_kind, version_id)
+        self.entries = list(entries or [])
         self.names = names or []
         self.prefixes: list[str] = []
+        self.version_scopes: list[dict] = []
+        self.deleted: list[dict] = []
         self._versioning = versioning
+        self._fail = fail
+
+    async def iter_owned_object_versions(self, scope):
+        self.version_scopes.append(dict(scope))
+        if self._fail:
+            raise RuntimeError("object version enumeration failed")
+        for entry in self.entries:
+            yield entry
+
+    async def delete_owned_object_version(self, ref):
+        self.deleted.append(dict(ref))
+        return True
 
     async def list_object_names(self, *, prefix):
         self.prefixes.append(prefix)
@@ -227,54 +238,6 @@ def test_proto_service_and_field_numbers():
     assert get.fields_by_name["command_id"].number == 2
     check = lp_pb.CheckTenantKBDispositionRequest.DESCRIPTOR
     assert [f.number for f in check.fields] == [1, 2, 3, 4]
-
-
-# ── trusted identity ────────────────────────────────────────────────────────
-
-
-@pytest.fixture
-def lifecycle_server():
-    service = TenantLifecycleService(pool=None)
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
-    lp_grpc.add_TenantKBLifecycleServiceServicer_to_server(
-        TenantKBLifecycleServicer(service), server
-    )
-    port = server.add_insecure_port("[::]:0")
-    server.start()
-    yield f"localhost:{port}"
-    server.stop(grace=None)
-
-
-def test_lifecycle_rpc_requires_trusted_actor(lifecycle_server):
-    stub = lp_grpc.TenantKBLifecycleServiceStub(
-        grpc.insecure_channel(lifecycle_server)
-    )
-    with pytest.raises(grpc.RpcError) as exc:
-        stub.GetComponentCommand(
-            lp_pb.GetComponentCommandRequest(
-                resource_tenant_id=TENANT_ID, command_id=COMMAND_ID
-            )
-        )
-    assert exc.value.code() == grpc.StatusCode.PERMISSION_DENIED
-    assert "TRUSTED_GOVERNANCE_IDENTITY_REQUIRED" in exc.value.details()
-
-
-def test_lifecycle_rpc_rejects_tenant_mismatch(lifecycle_server):
-    stub = lp_grpc.TenantKBLifecycleServiceStub(
-        grpc.insecure_channel(lifecycle_server)
-    )
-    with pytest.raises(grpc.RpcError) as exc:
-        stub.GetComponentCommand(
-            lp_pb.GetComponentCommandRequest(
-                resource_tenant_id=TENANT_ID, command_id=COMMAND_ID
-            ),
-            metadata=(
-                ("x-ani-actor", repo.TRUSTED_TENANT_ACTOR),
-                ("x-ani-tenant-id", OTHER_TENANT),
-            ),
-        )
-    assert exc.value.code() == grpc.StatusCode.PERMISSION_DENIED
-    assert "TRUSTED_TENANT_MISMATCH" in exc.value.details()
 
 
 # ── precheck ────────────────────────────────────────────────────────────────
@@ -394,15 +357,162 @@ async def test_check_legacy_missing_vector_store_id_is_unknown(monkeypatch):
     assert response.reason_code == repo.ORIGINAL_TARGET_UNKNOWN
 
 
+class _ReadOnlyConn(_GateConn):
+    """Fails the test if the read-only precheck executes a write."""
+
+    async def execute(self, sql, *args):
+        raise AssertionError(f"precheck executed SQL write: {sql}")
+
+
+def _verified_upload_close(monkeypatch):
+    monkeypatch.setattr(settings, "kb_upload_close_legacy_max_ttl_seconds", 3600)
+    monkeypatch.setattr(
+        settings, "kb_upload_close_max_request_duration_seconds", 30.0
+    )
+    monkeypatch.setattr(
+        settings, "kb_upload_close_max_request_duration_verified", True
+    )
+
+
 @pytest.mark.asyncio
-async def test_check_purge_versioned_bucket_is_unsupported(monkeypatch):
+async def test_check_purge_versioned_bucket_with_versions_is_supported_and_read_only(
+    monkeypatch,
+):
+    """O15: Enabled/Suspended is not a rejection; the actual version range is
+    inventoried read-only and reported supported when everything else holds."""
     _patch_check_inventory(
         monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
     )
+    _verified_upload_close(monkeypatch)
+    writes: list[str] = []
+
+    async def forbidden(*args, **kwargs):
+        writes.append("write")
+        raise AssertionError("precheck must not write lifecycle state")
+
+    monkeypatch.setattr(disposal_repo, "reserve_kb_disposal_in_tx", forbidden)
+    monkeypatch.setattr(disposal_repo, "begin_object_scan_in_tx", forbidden)
+    monkeypatch.setattr(
+        disposal_repo, "upsert_object_version_items_in_tx", forbidden
+    )
+    monkeypatch.setattr(
+        disposal_repo, "mark_object_version_result_in_tx", forbidden
+    )
+    obj = _FakeObjectStore(
+        entries=[
+            (settings.rustfs_bucket, f"{KB_ID}/doc", "VERSION", "v2"),
+            (settings.rustfs_bucket, f"{KB_ID}/doc", "VERSION", "v1"),
+            (settings.rustfs_bucket, f"{KB_ID}/doc", "DELETE_MARKER", "dm1"),
+        ],
+        versioning="Enabled",
+    )
     service = TenantLifecycleService(
-        pool=_Pool(),
+        pool=_Pool(_ReadOnlyConn()),
         vector_store=_FakeVectorStore(present=True),
-        object_store=_FakeObjectStore(names=[], versioning="Enabled"),
+        object_store=obj,
+    )
+
+    response = await service.check_disposition(
+        resource_tenant_id=TENANT_ID,
+        scope_key=SCOPE,
+        disposition=lp_pb.DATA_DISPOSITION_PURGE,
+    )
+
+    assert response.supported is True
+    assert response.unknown is False
+    assert response.reason_code == ""
+    # asset_count is the logical asset count (KB row + collection + one key),
+    # not the number of physical versions.
+    assert response.asset_count == 3
+    assert writes == []
+    assert obj.version_scopes == [
+        {
+            "tenant_id": TENANT_ID,
+            "kb_id": KB_ID,
+            "storage_backend_ref": disposal_repo.object_backend_ref(),
+            "bucket": settings.rustfs_bucket,
+            "object_prefix": f"{KB_ID}/",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_check_purge_marker_only_key_is_not_empty(monkeypatch):
+    _patch_check_inventory(
+        monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
+    )
+    _verified_upload_close(monkeypatch)
+    obj = _FakeObjectStore(
+        entries=[
+            (settings.rustfs_bucket, f"{KB_ID}/doc", "DELETE_MARKER", "dm1"),
+        ],
+        versioning="Suspended",
+    )
+    service = TenantLifecycleService(
+        pool=_Pool(_ReadOnlyConn()),
+        vector_store=_FakeVectorStore(present=False),
+        object_store=obj,
+    )
+
+    response = await service.check_disposition(
+        resource_tenant_id=TENANT_ID,
+        scope_key=SCOPE,
+        disposition=lp_pb.DATA_DISPOSITION_PURGE,
+    )
+
+    assert response.supported is True
+    assert response.unknown is False
+    assert response.asset_count == 2  # KB row + marker-only logical key
+
+
+class _ListOnlyObjectStore(_FakeObjectStore):
+    delete_owned_object_version = None
+
+
+@pytest.mark.asyncio
+async def test_check_purge_empty_range_does_not_require_delete_capability(
+    monkeypatch,
+):
+    """The empty path only needs a complete inventory; no delete probe."""
+    _patch_check_inventory(
+        monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
+    )
+    _verified_upload_close(monkeypatch)
+    service = TenantLifecycleService(
+        pool=_Pool(_ReadOnlyConn()),
+        vector_store=_FakeVectorStore(present=True),
+        object_store=_ListOnlyObjectStore(entries=[]),
+    )
+    response = await service.check_disposition(
+        resource_tenant_id=TENANT_ID,
+        scope_key=SCOPE,
+        disposition=lp_pb.DATA_DISPOSITION_PURGE,
+    )
+    assert response.supported is True
+    assert response.unknown is False
+
+
+@pytest.mark.asyncio
+async def test_check_purge_nonempty_range_requires_delete_capability(
+    monkeypatch,
+):
+    _patch_check_inventory(
+        monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
+    )
+    _verified_upload_close(monkeypatch)
+    service = TenantLifecycleService(
+        pool=_Pool(_ReadOnlyConn()),
+        vector_store=_FakeVectorStore(present=True),
+        object_store=_ListOnlyObjectStore(
+            entries=[
+                (
+                    settings.rustfs_bucket,
+                    f"{KB_ID}/doc",
+                    "VERSION",
+                    "v1",
+                )
+            ]
+        ),
     )
     response = await service.check_disposition(
         resource_tenant_id=TENANT_ID,
@@ -417,19 +527,15 @@ async def test_check_purge_versioned_bucket_is_unsupported(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_check_purge_versioning_query_unknown_is_unknown(monkeypatch):
+async def test_check_purge_version_enumeration_failure_is_unknown(monkeypatch):
     _patch_check_inventory(
         monkeypatch, kbs=[{"id": KB_ID, "vector_store_id": "kb_coll"}]
     )
-
-    class _RaisingObjectStore(_FakeObjectStore):
-        async def bucket_versioning_state(self):
-            raise RuntimeError("rustfs unavailable")
-
+    _verified_upload_close(monkeypatch)
     service = TenantLifecycleService(
-        pool=_Pool(),
+        pool=_Pool(_ReadOnlyConn()),
         vector_store=_FakeVectorStore(present=True),
-        object_store=_RaisingObjectStore(names=[]),
+        object_store=_FakeObjectStore(fail=True),
     )
     response = await service.check_disposition(
         resource_tenant_id=TENANT_ID,
@@ -439,6 +545,51 @@ async def test_check_purge_versioning_query_unknown_is_unknown(monkeypatch):
     assert response.supported is False
     assert response.unknown is True
     assert response.reason_code == repo.ORIGINAL_TARGET_UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_check_purge_disposal_item_scope_is_inventoried_after_catalog_gone(
+    monkeypatch,
+):
+    """An existing disposal record keeps its original prefix in the inventory
+    even when the KB row is no longer visible."""
+    _patch_check_inventory(monkeypatch, kbs=[], works=[], docs=0)
+    _verified_upload_close(monkeypatch)
+    item = {
+        "kb_id": KB_ID,
+        "object_prefix": f"{KB_ID}/",
+        "storage_backend_ref": disposal_repo.object_backend_ref(),
+        "vector_create_outcome": "ABSENT",
+        "vector_identity_source": "NONE_CONFIRMED",
+        "last_error": None,
+    }
+
+    async def list_items(conn, *, tenant_id, command_id=None):
+        return [item]
+
+    monkeypatch.setattr(disposal_repo, "list_disposal_items", list_items)
+    obj = _FakeObjectStore(
+        entries=[
+            (settings.rustfs_bucket, f"{KB_ID}/old-doc", "VERSION", "v1"),
+        ],
+        versioning="Enabled",
+    )
+    service = TenantLifecycleService(
+        pool=_Pool(_ReadOnlyConn()),
+        vector_store=_FakeVectorStore(present=False),
+        object_store=obj,
+    )
+
+    response = await service.check_disposition(
+        resource_tenant_id=TENANT_ID,
+        scope_key=SCOPE,
+        disposition=lp_pb.DATA_DISPOSITION_PURGE,
+    )
+
+    assert response.supported is True
+    assert response.unknown is False
+    assert response.asset_count == 2  # item + one logical object key
+    assert obj.version_scopes[0]["object_prefix"] == f"{KB_ID}/"
 
 
 @pytest.mark.asyncio
@@ -720,46 +871,38 @@ async def test_drain_command_blocks_while_unresolved_work_exists(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dispose_requires_drain_and_does_not_claim_retired(monkeypatch):
+async def test_dispose_only_accepts_and_does_not_claim_retired(monkeypatch):
     async def accept(conn, *, command, action):
         return _command_row(phase="ACCEPTED")
 
-    async def get_command(conn, *, tenant_id, command_id):
-        row = _command_row(phase="ACCEPTED")
-        row["action"] = "DISPOSE"
-        return row
-
-    async def get_fence(conn, *, tenant_id, scope_key=None):
-        return {
-            "state": "CLOSING",
-            "close_operation_id": OPERATION_ID,
-            "fenced_at": datetime.now(timezone.utc),
-            "disposition": "PURGE",
-            "retention_ref": "policy/ref",
-            "retention_until": None,
-        }
-
-    async def has_drain(conn, *, tenant_id, scope_key, operation_id):
-        return False
-
-    async def update(conn, **kwargs):
-        row = _command_row(phase=kwargs["phase"])
-        row["effect"] = kwargs.get("effect")
-        row["reason_code"] = kwargs.get("reason_code") or ""
-        row["owner_phase"] = kwargs.get("owner_phase")
-        return row
-
     monkeypatch.setattr(repo, "accept_command_in_tx", accept)
-    monkeypatch.setattr(repo, "get_command", get_command)
-    monkeypatch.setattr(repo, "get_tenant_fence", get_fence)
-    monkeypatch.setattr(repo, "has_succeeded_drain", has_drain)
-    monkeypatch.setattr(repo, "update_command_result_in_tx", update)
 
     service = TenantLifecycleService(pool=_Pool())
     result = await service.dispose_command(_command_pb())
-    assert result.phase == lp_pb.COMPONENT_PHASE_BLOCKED
-    assert result.reason_code == repo.DEPENDENCIES_NOT_DRAINED
+    assert result.phase == lp_pb.COMPONENT_PHASE_ACCEPTED
     assert result.effect != lp_pb.COMPONENT_EFFECT_RETIRED
+
+
+@pytest.mark.asyncio
+async def test_dispose_rpc_explicitly_resets_blocked_versions(monkeypatch):
+    reset_calls: list[tuple[str, str]] = []
+
+    async def accept(conn, *, command, action):
+        return _command_row(phase="ACCEPTED")
+
+    async def reset(conn, *, tenant_id, command_id):
+        reset_calls.append((tenant_id, command_id))
+        return 1
+
+    monkeypatch.setattr(repo, "accept_command_in_tx", accept)
+    monkeypatch.setattr(
+        disposal_repo, "reset_blocked_object_versions_for_command_in_tx", reset
+    )
+
+    service = TenantLifecycleService(pool=_Pool())
+    result = await service.dispose_command(_command_pb())
+    assert result.phase == lp_pb.COMPONENT_PHASE_ACCEPTED
+    assert reset_calls == [(TENANT_ID, COMMAND_ID)]
 
 
 @pytest.mark.asyncio

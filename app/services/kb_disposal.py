@@ -67,6 +67,46 @@ def _vector_store_name(kb_id: str) -> str:
     return f"kb_{kb_id.replace('-', '')}"
 
 
+def object_version_scope(
+    *,
+    tenant_id: str,
+    kb_id: str,
+    storage_backend_ref: str,
+    bucket: str,
+    object_prefix: str,
+) -> dict[str, str]:
+    """Build one trusted object-version scan scope.
+
+    The fixed range is the original ``{kb_id}/`` prefix, never a tenant UUID
+    prefix; the bucket/backend come from the persisted/verified mapping, not
+    from a request. Reused by the read-only precheck and the close worker so
+    both consume the same enumeration contract.
+    """
+    tenant = str(tenant_id or "").strip()
+    kb = str(kb_id or "").strip()
+    backend = str(storage_backend_ref or "").strip()
+    bucket_name = str(bucket or "").strip()
+    prefix = str(object_prefix or "")
+    if not tenant or not kb or not backend or not bucket_name:
+        raise ValueError(
+            "object version scope requires tenant_id, kb_id, "
+            "storage_backend_ref and bucket"
+        )
+    expected_prefix = f"{kb}/"
+    if prefix != expected_prefix:
+        raise ValueError(
+            f"object version scope prefix {prefix!r} is not the original "
+            f"KB range {expected_prefix!r}"
+        )
+    return {
+        "tenant_id": tenant,
+        "kb_id": kb,
+        "storage_backend_ref": backend,
+        "bucket": bucket_name,
+        "object_prefix": prefix,
+    }
+
+
 class KBDisposalService:
     """Owner-side DisposeTenantKB worker and its ordinary-Delete helpers."""
 
@@ -445,12 +485,39 @@ class KBDisposalService:
         for kb_id in targets:
             kb_row = kbs_by_id.get(kb_id)
             work = works_by_id.get(kb_id)
-            resolution = await self.resolve_original_collection_target(
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                kb_row=kb_row,
-                work=work,
-            )
+            async with self._pool.acquire() as conn:
+                existing = await disposal_repo.get_disposal_item(
+                    conn, tenant_id=tenant_id, kb_id=kb_id
+                )
+            if (
+                existing is not None
+                and existing.get("vector_store_id")
+                and str(existing.get("vector_create_outcome") or "") == "PRESENT"
+                and existing.get("vector_identity_source")
+            ):
+                # A repeated close invocation reads the already persisted
+                # target instead of re-probing a legacy name (which is absent
+                # after the first successful drop and must not flip the item
+                # back to unresolved).
+                resolution = {
+                    "status": "READY",
+                    "target": existing.get("vector_store_id"),
+                    "backend_ref": (
+                        existing.get("vector_backend_ref")
+                        or disposal_repo.vector_backend_ref()
+                    ),
+                    "identity_source": existing.get("vector_identity_source"),
+                    "outcome": "PRESENT",
+                    "checked_at": existing.get("vector_target_checked_at"),
+                    "reason_code": "",
+                }
+            else:
+                resolution = await self.resolve_original_collection_target(
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    kb_row=kb_row,
+                    work=work,
+                )
             snapshot = (
                 disposal_repo.kb_source_snapshot(kb_row)
                 if kb_row is not None
@@ -561,7 +628,13 @@ class KBDisposalService:
             )
             item = await self._reload_item(tenant_id=tenant_id, kb_id=kb_id)
 
-        if str(item.get("object_phase") or "") != "DONE":
+        if (
+            str(item.get("object_phase") or "") != "DONE"
+            or item.get("object_verified_at") is None
+        ):
+            # An old object_phase=DONE row without object_verified_at was not
+            # produced by the complete version contract (V.8); reverify it
+            # inside the same unfinished close command.
             await self.apply_object_disposal(
                 tenant_id=tenant_id, command=command, item=item
             )
@@ -993,6 +1066,17 @@ class KBDisposalService:
         command: dict[str, Any],
         item: dict[str, Any],
     ) -> None:
+        """Drive the version-aware object retirement state machine.
+
+        Phase order is INVENTORY -> DELETE_DATA -> VERIFY_DATA ->
+        DELETE_MARKERS -> FINAL_SCAN. A complete inventory is persisted
+        before any delete; only a complete VERIFY_DATA that confirms content
+        is empty advances to markers; the parent is DONE (and verified_at is
+        written) only after a complete FINAL_SCAN proves the whole original
+        scope empty. The old "Enabled/Suspended bucket is unsupported" reject
+        is gone; the frozen backend/ownership/upload-quiescence checks and
+        ``_purge_ready_reason`` still run first.
+        """
         kb_id = str(item["kb_id"])
         prefix = str(item.get("object_prefix") or f"{kb_id}/")
         backend = str(item.get("storage_backend_ref") or "").strip() or None
@@ -1016,6 +1100,18 @@ class KBDisposalService:
                 ),
             )
             return
+        if not callable(
+            getattr(self._object_store, "iter_owned_object_versions", None)
+        ):
+            await self._mark_object_blocked(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                last_error=(
+                    f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: object store "
+                    "does not implement managed version inventory"
+                ),
+            )
+            return
         blocked = await self._purge_ready_reason(
             tenant_id=tenant_id, command=command, scope=str(command.get("scope"))
         )
@@ -1024,60 +1120,486 @@ class KBDisposalService:
                 tenant_id=tenant_id, kb_id=kb_id, last_error=blocked
             )
             return
-        versioning = await self._bucket_versioning_state()
-        if versioning in ("Enabled", "Suspended"):
-            # Deleting current keys in a versioned bucket leaves noncurrent
-            # versions/delete markers. This adapter cannot retire them, so it
-            # reports BLOCKED instead of treating a delete marker as cleanup.
-            await self._mark_object_blocked(
-                tenant_id=tenant_id,
-                kb_id=kb_id,
-                last_error=disposal_repo.OBJECT_VERSION_RETIREMENT_UNSUPPORTED,
-            )
-            return
-        if versioning != "Off":
+
+        item_backend = backend or disposal_repo.object_backend_ref()
+        bucket = disposal_repo.object_backend_bucket()
+        store_bucket = getattr(self._object_store, "bucket", None)
+        if (
+            not bucket
+            or not isinstance(store_bucket, str)
+            or store_bucket != bucket
+        ):
             await self._mark_object_blocked(
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 last_error=(
-                    f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: bucket "
-                    "versioning state is unknown"
+                    f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: stored object "
+                    "backend/bucket does not match the current verified mapping"
                 ),
             )
             return
         try:
-            # Full recursive pagination, then re-list: a partial object
-            # deletion or a late write must not be reported as complete.
-            await self._object_store.remove_objects_by_prefix(prefix=prefix)
-            remaining = await self._object_store.list_object_names(prefix=prefix)
-        except ObjectStoreError as exc:
+            scope = object_version_scope(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                storage_backend_ref=item_backend,
+                bucket=bucket,
+                object_prefix=prefix,
+            )
+        except ValueError as exc:
             await self._mark_object_blocked(
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 last_error=f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: {exc}",
             )
             return
-        if remaining:
+
+        phase = str(item.get("object_scan_phase") or "INVENTORY")
+        if phase not in disposal_repo.OBJECT_SCAN_PHASES:
             await self._mark_object_blocked(
                 tenant_id=tenant_id,
                 kb_id=kb_id,
                 last_error=(
-                    f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: "
-                    f"{len(remaining)} object(s) remain under {prefix}"
+                    f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: unknown object "
+                    f"scan phase {phase!r}"
                 ),
             )
             return
-        await self._mark_object_done(tenant_id=tenant_id, kb_id=kb_id)
 
-    async def _bucket_versioning_state(self) -> str:
-        checker = getattr(self._object_store, "bucket_versioning_state", None)
-        if checker is None:
-            return "UNKNOWN"
         try:
-            state = await checker()
-        except Exception:  # noqa: BLE001 — unknown capability, do not delete
-            return "UNKNOWN"
-        return str(state or "UNKNOWN")
+            if phase == "COMPLETE":
+                if item.get("object_verified_at") is None:
+                    # Half-written state must not be trusted as complete.
+                    phase = "INVENTORY"
+                else:
+                    await self._mark_object_done(
+                        tenant_id=tenant_id, kb_id=kb_id
+                    )
+                    return
+
+            if phase == "INVENTORY":
+                result = await self._run_object_scan(
+                    tenant_id=tenant_id,
+                    command=command,
+                    item=item,
+                    scope=scope,
+                    scan_kind="INVENTORY",
+                )
+                if result is None:
+                    return
+                item = result["item"]
+                phase = str(item.get("object_scan_phase") or "DELETE_DATA")
+
+            if phase == "DELETE_DATA":
+                error = await self._delete_pending_object_versions(
+                    tenant_id=tenant_id,
+                    command=command,
+                    item=item,
+                    delete_kind="DATA",
+                )
+                if error is not None:
+                    await self._mark_object_blocked(
+                        tenant_id=tenant_id, kb_id=kb_id, last_error=error
+                    )
+                    return
+                item = await self._reload_item(
+                    tenant_id=tenant_id, kb_id=kb_id
+                )
+                handled, item, error = await self._run_verify_stage(
+                    tenant_id=tenant_id,
+                    command=command,
+                    item=item,
+                    scope=scope,
+                )
+                if not handled:
+                    return
+                if error is not None:
+                    await self._mark_object_blocked(
+                        tenant_id=tenant_id, kb_id=kb_id, last_error=error
+                    )
+                    return
+                if (
+                    str(item.get("object_scan_phase") or "")
+                    == "DELETE_MARKERS"
+                ):
+                    marker_error = await self._delete_pending_object_versions(
+                        tenant_id=tenant_id,
+                        command=command,
+                        item=item,
+                        delete_kind="MARKER",
+                    )
+                    if marker_error is not None:
+                        await self._mark_object_blocked(
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            last_error=marker_error,
+                        )
+                return
+
+            if phase == "VERIFY_DATA":
+                handled, item, error = await self._run_verify_stage(
+                    tenant_id=tenant_id,
+                    command=command,
+                    item=item,
+                    scope=scope,
+                )
+                if not handled:
+                    return
+                if error is not None:
+                    await self._mark_object_blocked(
+                        tenant_id=tenant_id, kb_id=kb_id, last_error=error
+                    )
+                    return
+                if (
+                    str(item.get("object_scan_phase") or "")
+                    == "DELETE_MARKERS"
+                ):
+                    marker_error = await self._delete_pending_object_versions(
+                        tenant_id=tenant_id,
+                        command=command,
+                        item=item,
+                        delete_kind="MARKER",
+                    )
+                    if marker_error is not None:
+                        await self._mark_object_blocked(
+                            tenant_id=tenant_id,
+                            kb_id=kb_id,
+                            last_error=marker_error,
+                        )
+                return
+
+            if phase == "DELETE_MARKERS":
+                error = await self._delete_pending_object_versions(
+                    tenant_id=tenant_id,
+                    command=command,
+                    item=item,
+                    delete_kind="MARKER",
+                )
+                if error is not None:
+                    await self._mark_object_blocked(
+                        tenant_id=tenant_id, kb_id=kb_id, last_error=error
+                    )
+                    return
+                item = await self._reload_item(
+                    tenant_id=tenant_id, kb_id=kb_id
+                )
+                result = await self._run_object_scan(
+                    tenant_id=tenant_id,
+                    command=command,
+                    item=item,
+                    scope=scope,
+                    scan_kind="FINAL_SCAN",
+                )
+                if result is None:
+                    return
+                error = self._object_scan_conflict(result)
+                if error is None:
+                    error = self._object_scan_blocked_error(result)
+                if error is not None:
+                    await self._mark_object_blocked(
+                        tenant_id=tenant_id, kb_id=kb_id, last_error=error
+                    )
+                    return
+                if result.get("complete"):
+                    await self._mark_object_done(
+                        tenant_id=tenant_id, kb_id=kb_id
+                    )
+                return
+
+            if phase == "FINAL_SCAN":
+                result = await self._run_object_scan(
+                    tenant_id=tenant_id,
+                    command=command,
+                    item=item,
+                    scope=scope,
+                    scan_kind="FINAL_SCAN",
+                )
+                if result is None:
+                    return
+                error = self._object_scan_conflict(result)
+                if error is None:
+                    error = self._object_scan_blocked_error(result)
+                if error is not None:
+                    await self._mark_object_blocked(
+                        tenant_id=tenant_id, kb_id=kb_id, last_error=error
+                    )
+                    return
+                if result.get("complete"):
+                    await self._mark_object_done(
+                        tenant_id=tenant_id, kb_id=kb_id
+                    )
+                return
+        except disposal_repo.StaleObjectScanError:
+            # Another close worker started a newer complete scan; it owns the
+            # generation. Do not record this scan's partial observations.
+            return
+        except disposal_repo.ObjectVersionIdentityConflictError as exc:
+            await self._mark_object_blocked(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                last_error=(
+                    f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: object version "
+                    f"identity conflict: {exc}"
+                ),
+            )
+            return
+        except (ObjectStoreError, ValueError, LookupError) as exc:
+            await self._mark_object_blocked(
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                last_error=f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: {exc}",
+            )
+            return
+
+    async def _run_verify_stage(
+        self,
+        *,
+        tenant_id: str,
+        command: dict[str, Any],
+        item: dict[str, Any],
+        scope: dict[str, str],
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        """Run one complete VERIFY_DATA generation.
+
+        Returns ``(handled, updated_item, error)``. ``handled=False`` means a
+        competing worker owns the newer generation; nothing else may be done.
+        """
+        result = await self._run_object_scan(
+            tenant_id=tenant_id,
+            command=command,
+            item=item,
+            scope=scope,
+            scan_kind="VERIFY_DATA",
+        )
+        if result is None:
+            return False, item, None
+        conflict = self._object_scan_conflict(result)
+        if conflict is not None:
+            return True, result["item"], conflict
+        blocked = self._object_scan_blocked_error(result)
+        if blocked is not None:
+            return True, result["item"], blocked
+        return True, result["item"], None
+
+    @staticmethod
+    def _object_scan_blocked_error(result: dict[str, Any]) -> str | None:
+        """Keep a failed child version visible instead of clearing its error."""
+        blocked = int(result.get("blocked") or 0)
+        if blocked <= 0:
+            return None
+        message = (
+            f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: {blocked} object "
+            "version(s) are blocked"
+        )
+        prefix = f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: "
+        details = []
+        for value in result.get("blocked_errors") or []:
+            detail = str(value).strip()
+            if detail.startswith(prefix):
+                detail = detail[len(prefix):].strip()
+            if detail:
+                details.append(detail)
+        if details:
+            message += ": " + "; ".join(details[:3])
+        return message
+
+    @staticmethod
+    def _object_scan_conflict(result: dict[str, Any]) -> str | None:
+        """Report a DELETED identity observed again instead of resurrecting it."""
+        reappeared = int(result.get("reappeared") or 0)
+        if reappeared <= 0:
+            return None
+        return (
+            f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: {reappeared} object "
+            "version(s) reappeared after verified deletion; original writes "
+            "may not be quiescent"
+        )
+
+    async def _run_object_scan(
+        self,
+        *,
+        tenant_id: str,
+        command: dict[str, Any],
+        item: dict[str, Any],
+        scope: dict[str, str],
+        scan_kind: str,
+    ) -> dict[str, Any] | None:
+        """Begin one complete scan generation, stream all versions, complete.
+
+        At most 100 observed versions are persisted per short transaction.
+        The SDK stream is consumed lazily; any enumeration error propagates
+        (the caller keeps the phase incomplete) and a retry starts a new
+        generation from the full range start.
+        """
+        command_id = str(command["command_id"])
+        kb_id = str(item["kb_id"])
+        expected_generation = int(item.get("object_scan_generation") or 0)
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                started = await disposal_repo.begin_object_scan_in_tx(
+                    conn,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    command_id=command_id,
+                    expected_generation=expected_generation,
+                    scan_kind=scan_kind,
+                )
+        if started is None:
+            return None
+        generation = int(started["object_scan_generation"])
+
+        batch: list[dict[str, str]] = []
+        async for bucket, object_key, version_kind, version_id in (
+            self._object_store.iter_owned_object_versions(scope)
+        ):
+            batch.append(
+                {
+                    "storage_backend_ref": scope["storage_backend_ref"],
+                    "bucket": bucket,
+                    "object_key": object_key,
+                    "version_kind": version_kind,
+                    "object_version_id": version_id,
+                }
+            )
+            if len(batch) >= 100:
+                await self._store_object_version_batch(
+                    tenant_id=tenant_id,
+                    command_id=command_id,
+                    kb_id=kb_id,
+                    generation=generation,
+                    batch=batch,
+                )
+                batch = []
+        if batch:
+            await self._store_object_version_batch(
+                tenant_id=tenant_id,
+                command_id=command_id,
+                kb_id=kb_id,
+                generation=generation,
+                batch=batch,
+            )
+
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                return await disposal_repo.complete_object_scan_in_tx(
+                    conn,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    command_id=command_id,
+                    generation=generation,
+                    scan_kind=scan_kind,
+                )
+
+    async def _store_object_version_batch(
+        self,
+        *,
+        tenant_id: str,
+        command_id: str,
+        kb_id: str,
+        generation: int,
+        batch: list[dict[str, str]],
+    ) -> None:
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                await disposal_repo.upsert_object_version_items_in_tx(
+                    conn,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    command_id=command_id,
+                    generation=generation,
+                    entries=batch,
+                )
+
+    async def _delete_pending_object_versions(
+        self,
+        *,
+        tenant_id: str,
+        command: dict[str, Any],
+        item: dict[str, Any],
+        delete_kind: str,
+    ) -> str | None:
+        """Delete every PENDING content/marker batch; return a real error.
+
+        Uses exact persisted version identities. Success only writes
+        DELETE_ACKED; a failure marks that child BLOCKED and stops the
+        current stage (a later retry entry explicitly CASes BLOCKED back to
+        PENDING). ACKED rows are never re-selected by the pending query.
+        """
+        command_id = str(command["command_id"])
+        kb_id = str(item["kb_id"])
+        while True:
+            async with self._pool.acquire() as conn:
+                rows = await disposal_repo.list_pending_object_versions(
+                    conn,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    command_id=command_id,
+                    delete_kind=delete_kind,
+                    limit=100,
+                )
+            if not rows:
+                return None
+            for row in rows:
+                ref = {
+                    key: row.get(key)
+                    for key in (
+                        "tenant_id",
+                        "kb_id",
+                        "storage_backend_ref",
+                        "bucket",
+                        "object_key",
+                        "version_kind",
+                        "object_version_id",
+                    )
+                }
+                try:
+                    await self._object_store.delete_owned_object_version(ref)
+                except Exception as exc:  # noqa: BLE001 — persist real error
+                    error = f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: {exc}"
+                    await self._mark_object_version_result(
+                        tenant_id=tenant_id,
+                        command_id=command_id,
+                        kb_id=kb_id,
+                        row=row,
+                        result="BLOCKED",
+                        last_error=error,
+                    )
+                    return error
+                marked = await self._mark_object_version_result(
+                    tenant_id=tenant_id,
+                    command_id=command_id,
+                    kb_id=kb_id,
+                    row=row,
+                    result="DELETE_ACKED",
+                    last_error=None,
+                )
+                if marked is None:
+                    raise disposal_repo.StaleObjectScanError(
+                        "object version row changed during delete"
+                    )
+
+    async def _mark_object_version_result(
+        self,
+        *,
+        tenant_id: str,
+        command_id: str,
+        kb_id: str,
+        row: dict[str, Any],
+        result: str,
+        last_error: str | None,
+    ) -> dict[str, Any] | None:
+        async with self._pool.acquire() as conn:
+            async with conn.transaction():
+                return await disposal_repo.mark_object_version_result_in_tx(
+                    conn,
+                    tenant_id=tenant_id,
+                    kb_id=kb_id,
+                    command_id=command_id,
+                    row_id=str(row["id"]),
+                    expected_phase="PENDING",
+                    result=result,
+                    last_error=last_error,
+                )
 
     async def _mark_object_done(self, *, tenant_id: str, kb_id: str) -> None:
         async with self._pool.acquire() as conn:
