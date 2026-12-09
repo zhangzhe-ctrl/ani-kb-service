@@ -1387,10 +1387,21 @@ class KBDisposalService:
         blocked = int(result.get("blocked") or 0)
         if blocked <= 0:
             return None
-        return (
+        message = (
             f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: {blocked} object "
             "version(s) are blocked"
         )
+        prefix = f"{disposal_repo.OBJECT_DISPOSAL_FAILED}: "
+        details = []
+        for value in result.get("blocked_errors") or []:
+            detail = str(value).strip()
+            if detail.startswith(prefix):
+                detail = detail[len(prefix):].strip()
+            if detail:
+                details.append(detail)
+        if details:
+            message += ": " + "; ".join(details[:3])
+        return message
 
     @staticmethod
     def _object_scan_conflict(result: dict[str, Any]) -> str | None:

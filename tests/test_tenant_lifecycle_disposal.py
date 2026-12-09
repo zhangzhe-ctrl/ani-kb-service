@@ -869,16 +869,22 @@ def _install_fakes(monkeypatch, state) -> None:
             if row["version_kind"] == "DELETE_MARKER"
             and row["phase"] != "DELETED"
         )
-        blocked = (
-            sum(
-                1
+        blocked_rows = (
+            [
+                row
                 for row in rows
                 if row["phase"] == "BLOCKED"
                 and row["version_kind"] in kinds
-            )
+            ]
             if kinds
-            else 0
+            else []
         )
+        blocked = len(blocked_rows)
+        blocked_errors = [
+            row.get("last_error")
+            for row in blocked_rows
+            if row.get("last_error")
+        ]
         complete = False
         if scan_kind == "INVENTORY":
             next_phase = "DELETE_DATA"
@@ -916,6 +922,7 @@ def _install_fakes(monkeypatch, state) -> None:
             "marker_remaining": marker_remaining,
             "reappeared": reappeared,
             "blocked": blocked,
+            "blocked_errors": blocked_errors,
             "next_phase": next_phase,
             "complete": complete,
         }
@@ -1495,6 +1502,7 @@ async def test_object_failure_keeps_version_identity_and_resumes(monkeypatch):
     still = await service.process(tenant_id=TENANT_ID, command_id=COMMAND_ID)
     assert still["phase"] == "BLOCKED"
     assert still["reason_code"] == disposal_repo.OBJECT_DISPOSAL_FAILED
+    assert "object version removal failed" in state["items"][KB_ID]["last_error"]
     assert retained_attempts() == attempts_before
 
     await _explicit_retry(service)
