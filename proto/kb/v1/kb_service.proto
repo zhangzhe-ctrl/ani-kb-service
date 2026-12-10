@@ -344,6 +344,10 @@ message KnowledgeBase {
   string default_inference_service = 14 [deprecated = true]; // legacy model-name key; mapped server-side
   string default_chat_service_id      = 15; // chat inference service version UUID
   string default_embedding_service_id = 16; // embedding inference service version UUID
+  // 创建/更新时快照的推理服务展示名（resolver 的 served_model_name）。
+  // 旧行为空 → 前端回退展示对应 UUID。
+  string default_chat_service_name      = 17;
+  string default_embedding_service_name = 18;
 }
 
 message KBDocument {

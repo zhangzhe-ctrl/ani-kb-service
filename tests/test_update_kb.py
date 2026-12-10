@@ -348,9 +348,10 @@ def test_update_kb_poison_key_self_heals():
     events = {(e[0]): e for e in conn.events}
     complete_args = events["complete_operation"][1]
     assert complete_args[0] == poison_task_id
-    # find ran twice: replay check + post-violation re-find.
+    # find ran three times: pre-tx cheap replay read, in-tx replay check,
+    # post-violation re-find.
     kinds = [e[0] for e in conn.events]
-    assert kinds.count("find_idempotency") == 2
+    assert kinds.count("find_idempotency") == 3
 
 
 def test_update_kb_poison_key_row_vanished_reraises():
@@ -556,6 +557,157 @@ def test_update_kb_chat_service_change_no_rebuild():
     assert ctx.aborted is None
     assert _transition_calls(conn) == []
     assert "insert_outbox" not in [e[0] for e in conn.events]
+
+
+class _SnapshotResolverClient:
+    """Fake ResolveInternalEndpoint client for the chat-snapshot tests."""
+
+    def __init__(self, *, fail_ids=frozenset(), fail_all=False, empty_names=frozenset()):
+        self.fail_ids = set(fail_ids)
+        self.fail_all = fail_all
+        self.empty_names = set(empty_names)
+        self.calls: list[str] = []
+
+    async def resolve_endpoint(self, *, inference_service_id, tenant_id):
+        from app.inference_service.client import InferenceServiceClientError
+        from app.inference_service.client import ResolvedEndpoint
+
+        self.calls.append(inference_service_id)
+        if self.fail_all or inference_service_id in self.fail_ids:
+            raise InferenceServiceClientError("service not ready")
+        return ResolvedEndpoint(
+            base_url="http://svc:8000/v1",
+            served_model_name=(
+                "" if inference_service_id in self.empty_names
+                else f"model-{inference_service_id}"
+            ),
+            inference_service_id=inference_service_id,
+            model_version_id=f"mv-{inference_service_id}",
+        )
+
+
+def test_update_kb_chat_snapshot_persisted():
+    """chat UUID 非空时先经 resolver 解析，served_model_name / version_id
+    随 update_kb 一并写入（migration 018 快照，名称永远与 UUID 对应）。"""
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_chat_service_id=CHAT_NEW),
+        before_row=_kb_row(),
+    )
+    resolver = _SnapshotResolverClient()
+    servicer = KBServiceServicer(
+        pool=_MockPool(conn),
+        inference_service_client_factory=lambda: resolver,
+    )
+    ctx = _FakeContext()
+
+    _run(servicer._update_kb(_req(default_chat_service_id=CHAT_NEW), ctx))
+
+    assert ctx.aborted is None
+    events = {(e[0]): e for e in conn.events}
+    args = events["update_kb"][2]
+    assert args[4] == CHAT_NEW                          # chat UUID
+    assert args[6] == f"model-{CHAT_NEW}"               # 快照展示名
+    assert args[7] == f"mv-{CHAT_NEW}"                  # 快照版本 id
+
+
+def test_update_kb_chat_unresolvable_aborts_before_update():
+    """resolver 解析失败 = FAILED_PRECONDITION，UPDATE 不执行（不允许出现
+    名称与 UUID 不对应的落库状态）。"""
+    conn = _UpdateKBMockConn(before_row=_kb_row())
+    resolver = _SnapshotResolverClient(fail_ids={CHAT_NEW})
+    servicer = KBServiceServicer(
+        pool=_MockPool(conn),
+        inference_service_client_factory=lambda: resolver,
+    )
+    ctx = _FakeContext()
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        _run(servicer._update_kb(_req(default_chat_service_id=CHAT_NEW), ctx))
+
+    assert ctx.aborted[0] == grpc.StatusCode.FAILED_PRECONDITION
+    assert _update_count(conn) == 0
+
+
+def test_update_kb_completed_replay_with_resolver_down_returns_recorded():
+    """P2：已完成的 update 用同一 idempotency key 重试时，即使 resolver
+    全挂且请求带 chat UUID，也必须返回成功快照（重放语义不因 resolver
+    故障翻转为 FAILED_PRECONDITION）。"""
+    recorded_row = _kb_row(name="kb-replayed")
+    existing_task = {
+        "id": uuid.uuid4(),
+        "operation_type": "kb.update",
+        "status": "completed",
+        "result": recorded_row,
+    }
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(name="should-not-run"),
+        existing_task=existing_task,
+    )
+    resolver = _SnapshotResolverClient(fail_all=True)
+    servicer = KBServiceServicer(
+        pool=_MockPool(conn),
+        inference_service_client_factory=lambda: resolver,
+    )
+    ctx = _FakeContext()
+
+    result = _run(
+        servicer._update_kb(
+            _req(name="kb-replayed", default_chat_service_id=CHAT_NEW), ctx
+        )
+    )
+
+    assert ctx.aborted is None
+    assert result.name == "kb-replayed"
+    # 重放路径不打 resolver，也不执行 UPDATE。
+    assert resolver.calls == []
+    assert _update_count(conn) == 0
+
+
+def test_update_kb_missing_kb_with_chat_id_resolver_down_not_found():
+    """P2：KB 不存在/跨租户时保持 NOT_FOUND——resolver 故障不得把错误
+    优先级从 NOT_FOUND 改成 FAILED_PRECONDITION，调用方需要区分
+    "KB 不存在"与"服务不可用"。"""
+    conn = _UpdateKBMockConn(before_row=None, update_result=None)
+    resolver = _SnapshotResolverClient(fail_all=True)
+    servicer = KBServiceServicer(
+        pool=_MockPool(conn),
+        inference_service_client_factory=lambda: resolver,
+    )
+    ctx = _FakeContext()
+
+    with pytest.raises(RuntimeError, match="NOT_FOUND"):
+        _run(
+            servicer._update_kb(
+                _req(default_chat_service_id=CHAT_NEW), ctx
+            )
+        )
+
+    assert ctx.aborted[0] == grpc.StatusCode.NOT_FOUND
+    # 存在性检查前置：resolver 一次都不打。
+    assert resolver.calls == []
+    assert _update_count(conn) == 0
+
+
+def test_update_kb_chat_empty_served_model_name_aborts():
+    """P3 快照一致性：resolver 返回空 served_model_name 时不允许落库
+    （repo 层 COALESCE 会保留旧名，出现 UUID 与展示名错配），空名按
+    FAILED_PRECONDITION 处理，UPDATE 不执行。"""
+    conn = _UpdateKBMockConn(
+        update_result=_kb_row(default_chat_service_id=CHAT_NEW),
+        before_row=_kb_row(),
+    )
+    resolver = _SnapshotResolverClient(empty_names={CHAT_NEW})
+    servicer = KBServiceServicer(
+        pool=_MockPool(conn),
+        inference_service_client_factory=lambda: resolver,
+    )
+    ctx = _FakeContext()
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        _run(servicer._update_kb(_req(default_chat_service_id=CHAT_NEW), ctx))
+
+    assert ctx.aborted[0] == grpc.StatusCode.FAILED_PRECONDITION
+    assert _update_count(conn) == 0
 
 
 def test_update_kb_legacy_mode_same_mapped_id_accepted():

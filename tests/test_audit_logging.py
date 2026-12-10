@@ -388,6 +388,10 @@ async def test_kb_create_success_writes_audit_in_same_tx():
         "default_inference_service": None,  # 未设置 → NULL 快照
         "default_chat_service_id": None,
         "default_embedding_service_id": None,
+        "default_chat_service_name": None,
+        "default_embedding_service_name": None,
+        "default_chat_service_version_id": None,
+        "default_embedding_service_version_id": None,
     }
     assert args[6] is None and args[7] is None     # no error on success
     # Same transaction as the kb INSERT (audit commits iff the KB does).

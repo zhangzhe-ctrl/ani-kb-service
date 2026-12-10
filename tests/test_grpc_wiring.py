@@ -29,6 +29,7 @@ sys.path.insert(0, _SERVICE_ROOT)
 sys.path.insert(0, os.path.join(_SERVICE_ROOT, "app", "generated"))
 
 from app.api.grpc_server import KBServiceServicer, _vector_store_name
+from app.inference_service.client import InferenceServiceClientError
 from app.generated.common.v1 import common_pb2
 from app.generated.kb.v1 import kb_service_pb2 as kb_pb
 from app.generated.kb.v1 import kb_service_pb2_grpc as kb_grpc
@@ -891,6 +892,199 @@ def test_create_kb_explicit_service_ids_persist_and_complete_kb_create(
         and c[1]["name"] == _vector_store_name(str(result.id))
         for c in vs.calls
     )
+
+
+class _SnapshotResolverClient:
+    """Fake ResolveInternalEndpoint client for the name-snapshot tests."""
+
+    def __init__(self, *, fail_ids=frozenset(), fail_all=False):
+        self.fail_ids = set(fail_ids)
+        self.fail_all = fail_all
+        self.calls: list[str] = []
+
+    async def resolve_endpoint(self, *, inference_service_id, tenant_id):
+        from app.inference_service.client import ResolvedEndpoint
+
+        self.calls.append(inference_service_id)
+        if self.fail_all or inference_service_id in self.fail_ids:
+            raise InferenceServiceClientError("service not ready")
+        return ResolvedEndpoint(
+            base_url="http://svc:8000/v1",
+            served_model_name=f"model-{inference_service_id}",
+            inference_service_id=inference_service_id,
+            model_version_id=f"mv-{inference_service_id}",
+        )
+
+
+def test_create_kb_persists_service_name_snapshot(monkeypatch):
+    """CreateKB 快照（migration 018）：建库前 resolver 解析出的
+    served_model_name / model_version_id 随 UUID 一并写入 KB 行，且维度
+    探测复用同一解析结果（不再重复 RPC）。"""
+    from app.repositories import tenant_lifecycle as lifecycle_repo
+
+    completed: list[str] = []
+    original_mark = lifecycle_repo.mark_kb_create_metadata_recorded_in_tx
+
+    async def mark(conn, *, work_id, owner_id, epoch):
+        completed.append(work_id)
+        return await original_mark(
+            conn, work_id=work_id, owner_id=owner_id, epoch=epoch
+        )
+
+    monkeypatch.setattr(
+        lifecycle_repo, "mark_kb_create_metadata_recorded_in_tx", mark
+    )
+
+    conn = _CreateLifecycleConn()
+    vs = _FakeVectorStore()
+    rag = _FakeRagEngineGrpc()
+    resolver = _SnapshotResolverClient()
+    servicer = KBServiceServicer(
+        pool=_CreateLifecyclePool(conn),
+        vector_store=vs,
+        rag_engine_grpc_client_factory=lambda: rag,
+        inference_service_client_factory=lambda: resolver,
+    )
+    req = kb_pb.CreateKBRequest(
+        tenant_id=TENANT_ID,
+        name="kb-snapshot",
+        embedding_model="bge-m3",
+        default_chat_service_id=CHAT_SERVICE_ID,
+        default_embedding_service_id=EMBEDDING_SERVICE_ID,
+    )
+
+    import asyncio
+
+    result = asyncio.new_event_loop().run_until_complete(
+        servicer._create_kb(req, _StubContext())
+    )
+
+    assert len(conn.kb_inserts) == 1
+    insert_args = conn.kb_inserts[0]
+    assert insert_args[11] == f"model-{CHAT_SERVICE_ID}"
+    assert insert_args[12] == f"model-{EMBEDDING_SERVICE_ID}"
+    assert insert_args[13] == f"mv-{CHAT_SERVICE_ID}"
+    assert insert_args[14] == f"mv-{EMBEDDING_SERVICE_ID}"
+    # 维度探测复用 embedding 解析结果：每个 UUID 只解析一次。
+    assert sorted(resolver.calls) == sorted(
+        [CHAT_SERVICE_ID, EMBEDDING_SERVICE_ID]
+    )
+    assert rag.embed_calls[0]["runtime_endpoint"] == "http://svc:8000/v1"
+    assert len(completed) == 1
+
+
+def test_create_kb_unresolvable_service_aborts_before_kb_insert():
+    """任一角色 resolver 解析失败 = 建库前 abort（FAILED_PRECONDITION），
+    不产生需要软删的半成品 KB 行。"""
+    conn = _CreateLifecycleConn()
+    resolver = _SnapshotResolverClient(fail_ids={CHAT_SERVICE_ID})
+    servicer = KBServiceServicer(
+        pool=_CreateLifecyclePool(conn),
+        vector_store=_FakeVectorStore(),
+        rag_engine_grpc_client_factory=lambda: _FakeRagEngineGrpc(),
+        inference_service_client_factory=lambda: resolver,
+    )
+    req = kb_pb.CreateKBRequest(
+        tenant_id=TENANT_ID,
+        name="kb-bad-chat",
+        embedding_model="bge-m3",
+        default_chat_service_id=CHAT_SERVICE_ID,
+        default_embedding_service_id=EMBEDDING_SERVICE_ID,
+    )
+
+    import asyncio
+
+    with pytest.raises(RuntimeError, match="FAILED_PRECONDITION"):
+        asyncio.new_event_loop().run_until_complete(
+            servicer._create_kb(req, _StubContext())
+        )
+
+    assert conn.kb_inserts == []  # 建库前失败：无 KB 行落库
+
+
+class _ReplayCompletedCreateConn(_CreateLifecycleConn):
+    """P2 replay fixture: the pre-transaction cheap read finds a completed
+    kb.create operation whose KB is still alive."""
+
+    def __init__(self, recorded_row):
+        super().__init__()
+        self._recorded_row = recorded_row
+        self.find_calls = 0
+
+    async def fetchrow(self, sql, *args):
+        if "FROM kb_operations" in sql and "idempotency_key" in sql:
+            self.find_calls += 1
+            return {
+                "id": uuid.uuid4(),
+                "operation_type": "kb.create",
+                "status": "completed",
+                "result": self._recorded_row,
+            }
+        if "FROM knowledge_bases" in sql and "INSERT" not in sql:
+            # kb_repo.get_kb replay liveness read: return the same row.
+            return self._recorded_row
+        return await super().fetchrow(sql, *args)
+
+
+def test_create_kb_completed_replay_with_resolver_down_returns_snapshot():
+    """P2：已成功建库的请求用同一 idempotency key 重试时，即使 resolver
+    全挂（推理服务已删除/未就绪），也必须直接返回成功快照，而不是把
+    "重放成功"变成 FAILED_PRECONDITION——resolver 只在真正建库的路径
+    执行。"""
+    import asyncio
+
+    from datetime import datetime, timezone
+
+    recorded_row = {
+        "id": uuid.uuid4(),
+        "tenant_id": uuid.UUID(TENANT_ID),
+        "name": "kb-replayed",
+        "description": "",
+        "embedding_model": "bge-m3",
+        "chunk_size": 1024,
+        "top_k": 5,
+        "score_threshold": 0.3,
+        "retrieval_mode": "hybrid",
+        "default_inference_service": "",
+        "default_chat_service_id": CHAT_SERVICE_ID,
+        "default_embedding_service_id": EMBEDDING_SERVICE_ID,
+        "default_chat_service_name": f"model-{CHAT_SERVICE_ID}",
+        "default_embedding_service_name": f"model-{EMBEDDING_SERVICE_ID}",
+        "default_chat_service_version_id": f"mv-{CHAT_SERVICE_ID}",
+        "default_embedding_service_version_id": f"mv-{EMBEDDING_SERVICE_ID}",
+        "status": "active",
+        "doc_count": 0,
+        "created_at": datetime(2026, 12, 1, tzinfo=timezone.utc),
+        "updated_at": datetime(2026, 12, 1, tzinfo=timezone.utc),
+        "vector_store_id": None,
+    }
+    conn = _ReplayCompletedCreateConn(recorded_row)
+    resolver = _SnapshotResolverClient(fail_all=True)
+    servicer = KBServiceServicer(
+        pool=_CreateLifecyclePool(conn),
+        vector_store=_FakeVectorStore(),
+        rag_engine_grpc_client_factory=lambda: _FakeRagEngineGrpc(),
+        inference_service_client_factory=lambda: resolver,
+    )
+    req = kb_pb.CreateKBRequest(
+        tenant_id=TENANT_ID,
+        name="kb-replayed",
+        embedding_model="bge-m3",
+        default_chat_service_id=CHAT_SERVICE_ID,
+        default_embedding_service_id=EMBEDDING_SERVICE_ID,
+    )
+
+    result = asyncio.new_event_loop().run_until_complete(
+        servicer._create_kb(req, _StubContext())
+    )
+
+    assert result.name == "kb-replayed"
+    assert (
+        result.default_chat_service_name == f"model-{CHAT_SERVICE_ID}"
+    )
+    # 重放路径不打 resolver，也不落新 KB 行。
+    assert resolver.calls == []
+    assert conn.kb_inserts == []
 
 
 def test_create_kb_probe_failure_closes_kb_create_work_and_operation(

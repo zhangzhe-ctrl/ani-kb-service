@@ -644,6 +644,41 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         """CreateKB: idempotent KB + Core vector-store (SPEC §6.1)."""
         return _run_async(self._create_kb(request, context))
 
+    async def _replay_completed_kb_create(
+        self, *, tenant_id: str, idem_key: str
+    ) -> kb_pb.KnowledgeBase | None:
+        """事务外 cheap read：已完成 kb.create 的幂等重放快照。
+
+        返回 None = 未命中（走正常建库路径）；命中且 KB 仍存活 = 直接返回
+        快照，不再打任何 resolver RPC（重放语义：成功过的操作不因后续
+        resolver 故障翻转为 FAILED_PRECONDITION）。与事务内重放判断的
+        语义一致：仅当记录的 KB 仍存活才重放。
+        """
+        if self._pool is None:
+            return None
+        async with self._pool.acquire() as conn:
+            existing = await operation_repo.find_by_idempotency_key(
+                conn,
+                tenant_id=tenant_id,
+                idempotency_key=idem_key,
+                operation_type="kb.create",
+            )
+            if not (existing and existing.get("result")):
+                return None
+            result = existing["result"]
+            if isinstance(result, str):
+                result = json.loads(result)
+            replay_id = str(result.get("id") or "")
+            if not replay_id:
+                return None
+            replay_kb = await kb_repo.get_kb(
+                conn, tenant_id=tenant_id, kb_id=replay_id
+            )
+            if replay_kb is None:
+                # 软删/墓碑：跳过重放，落到正常建库路径。
+                return None
+            return _kb_row_to_pb(replay_kb)
+
     async def _create_kb(self, request, context) -> kb_pb.KnowledgeBase:
         # 1. validate idempotency_key
         idem = getattr(request, "idempotency_key", "") or ""
@@ -737,6 +772,43 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             return  # unreachable; for type checkers
         except InferenceServiceClientError as exc:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            return  # unreachable; for type checkers
+
+        # 幂等重放前置（P2 修复）：在打任何 resolver RPC 之前先做一次事务
+        # 外 cheap read。已成功建库的请求用同一 idempotency key 重试时，必须
+        # 直接返回成功快照——即使推理服务此时已删除/未就绪或 resolver 不可
+        # 用，也不能把"重放成功"变成 FAILED_PRECONDITION。未命中重放（新
+        # 建库路径）才继续走下方 resolver 解析。事务内还会再查一次，保持
+        # 与提交原子性一致。
+        replay_pb = await self._replay_completed_kb_create(
+            tenant_id=tenant_id, idem_key=idem_key
+        )
+        if replay_pb is not None:
+            return replay_pb
+
+        # 建库前统一解析运行时端点并快照展示名（migration 018）：
+        #   - embedding：解析出的 endpoint 直接复用给后续维度探测，解析
+        #     失败在建库前 abort，不再产生需要软删的半成品 KB 行；
+        #   - chat：必发一次 resolver RPC（失败 = 建库失败
+        #     FAILED_PRECONDITION），把"chat 服务选错/未就绪"提前暴露，
+        #     同时拿到 served_model_name / model_version_id 快照。
+        try:
+            embed_endpoint, embed_model, embed_version = (
+                await self._resolve_required_endpoint_or_raise(
+                    tenant_id=tenant_id,
+                    inference_service_id=default_embedding_service_id,
+                    role="embedding",
+                )
+            )
+            _, chat_model, chat_version = (
+                await self._resolve_required_endpoint_or_raise(
+                    tenant_id=tenant_id,
+                    inference_service_id=default_chat_service_id,
+                    role="chat",
+                )
+            )
+        except RuntimeEndpointResolutionError as exc:
+            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
             return  # unreachable; for type checkers
 
         request_fp = _kb_create_request_fingerprint(
@@ -942,6 +1014,12 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                                 default_chat_service_id=default_chat_service_id,
                                 default_embedding_service_id=(
                                     default_embedding_service_id
+                                ),
+                                default_chat_service_name=chat_model,
+                                default_embedding_service_name=embed_model,
+                                default_chat_service_version_id=chat_version,
+                                default_embedding_service_version_id=(
+                                    embed_version
                                 ),
                             )
                         except asyncpg.UniqueViolationError:
@@ -1177,12 +1255,10 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 grpc.StatusCode.FAILED_PRECONDITION,
                 "KB_CREATE_IN_PROGRESS: original KB create could not be claimed",
             )
-        # Resolve the embedding service endpoint from its version UUID so the
-        # probe connects directly to the tenant's own service. The canonical
-        # served_model_name is used as the request-body model. 用「raise 而非
-        # abort」的变体：外层统一 try 需要拿到真实原因后再决定状态码（abort
-        # 抛出的是无属性、str() 为空的裸 Exception）。探测失败 = 建库失败
-        # （取消"降级 env 默认维度"路径）：维度错配会让检索静默错配。
+        # 维度探测直接复用建库前解析出的 embedding endpoint/model（同一
+        # resolver 结果，不重复 RPC）。用「raise 而非 abort」语义不变：
+        # 探测失败 = 建库失败（取消"降级 env 默认维度"路径）：维度错配
+        # 会让检索静默错配。
         probe_dim = 0
         try:
             if self._rag_engine_grpc_client_factory is not None:
@@ -1190,11 +1266,7 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
             else:
                 rag_engine_grpc = _default_rag_engine_grpc_client()
             probe_endpoint, probe_model, probe_version = (
-                await self._resolve_required_endpoint_or_raise(
-                    tenant_id=tenant_id,
-                    inference_service_id=default_embedding_service_id,
-                    role="embedding",
-                )
+                embed_endpoint, embed_model, embed_version
             )
             _, probe_dim = await rag_engine_grpc.embed(
                 texts=["dimension probe"], model=probe_model,
@@ -1204,11 +1276,6 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                 raise RuntimeError(
                     f"embedding service returned invalid dimension {probe_dim!r}"
                 )
-        except RuntimeEndpointResolutionError as exc:
-            # 解析不出运行时地址 = 建库失败（不猜版本、不静默换模型）。
-            await _fail_before_collection(str(exc))
-            context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
-            return  # unreachable
         except Exception as exc:  # noqa: BLE001 — 探测失败即建库失败
             reason = (
                 "embedding dimension probe failed for inference service "
@@ -1412,6 +1479,64 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
         tenant_id = request.tenant_id
         idem_key = request.idempotency_key
 
+        # 幂等重放/存在性检查前置（P2 修复）：在打 resolver RPC 之前先做
+        # 事务外 cheap read。已完成的 update 用同一 idempotency key 重试时
+        # 直接返回快照；KB 不存在/跨租户时记 kb_missing 标记并跳过
+        # resolver——事务内 UPDATE 仍以 NOT_FOUND 收场（失败审计语义不
+        # 变），resolver 故障也不会把 NOT_FOUND 抢改成 FAILED_PRECONDITION。
+        kb_missing = False
+        async with self._pool.acquire() as conn:
+            existing_pre = await operation_repo.find_by_idempotency_key(
+                conn,
+                tenant_id=tenant_id,
+                idempotency_key=idem_key,
+                operation_type="kb.update",
+            )
+            if existing_pre and existing_pre.get("result"):
+                result_pre = existing_pre["result"]
+                if isinstance(result_pre, str):
+                    result_pre = json.loads(result_pre)
+                return _kb_row_to_pb(result_pre)
+            before_pre = await kb_repo.get_kb(
+                conn, tenant_id=tenant_id, kb_id=request.kb_id
+            )
+            kb_missing = before_pre is None
+
+        # chat 服务 UUID 变更时先经 resolver 解析新端点（RPC 放在事务外）：
+        # 解析失败 = FAILED_PRECONDITION，保证落库的名称/版本快照永远与
+        # UUID 对应；embedding UUID 受护栏保护不可切换，名称无需重快照。
+        # KB 缺失（kb_missing）时不打 resolver：错误必须是 NOT_FOUND。
+        chat_service_name = ""
+        chat_service_version_id = ""
+        if (request.default_chat_service_id or "").strip() and not kb_missing:
+            try:
+                _, chat_service_name, chat_service_version_id = (
+                    await self._resolve_required_endpoint_or_raise(
+                        tenant_id=tenant_id,
+                        inference_service_id=request.default_chat_service_id,
+                        role="chat",
+                    )
+                )
+            except RuntimeEndpointResolutionError as exc:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+                return  # unreachable; for type checkers
+            # 快照一致性（P3）：resolver 契约不保证 served_model_name 非空。
+            # 若为空仍写库会出现"UUID 已更新而展示名保留旧值"的错配
+            # （repo 层 COALESCE 保持旧值），故空名按解析失败处理。仅在
+            # 真实 resolver 链路上强制（无 factory 的 skeleton/测试装配走
+            # best-effort 分支，维持原有空快照行为）。
+            if (
+                not chat_service_name
+                and self._inference_service_client_factory is not None
+            ):
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"chat inference service {request.default_chat_service_id} "
+                    "resolved with an empty served_model_name; refusing to "
+                    "snapshot an inconsistent (uuid, name) pair",
+                )
+                return  # unreachable; for type checkers
+
         # 2-4. single transaction: idempotency replay check, UPDATE, and the
         # kb_operations idempotency record (insert + complete) all commit
         # atomically — no partial failure can leave a poison pending row
@@ -1538,6 +1663,10 @@ class KBServiceServicer(pb_grpc.KBServiceServicer):
                             ),
                             default_embedding_service_id=(
                                 request.default_embedding_service_id or ""
+                            ),
+                            default_chat_service_name=chat_service_name,
+                            default_chat_service_version_id=(
+                                chat_service_version_id
                             ),
                         )
                     except asyncpg.UniqueViolationError:
@@ -5772,6 +5901,12 @@ def _kb_row_to_pb(row: dict[str, Any]) -> kb_pb.KnowledgeBase:
         default_embedding_service_id=str(
             row.get("default_embedding_service_id") or ""
         ),
+        default_chat_service_name=str(
+            row.get("default_chat_service_name") or ""
+        ),
+        default_embedding_service_name=str(
+            row.get("default_embedding_service_name") or ""
+        ),
         status=row.get("status") or "",
         doc_count=row.get("doc_count") or 0,
         created_at=_ts(row.get("created_at")),
@@ -6075,6 +6210,12 @@ def _kb_audit_snapshot(kb_row: dict[str, Any] | None) -> dict[str, Any] | None:
         "default_inference_service": kb_row.get("default_inference_service"),
         "default_chat_service_id": kb_row.get("default_chat_service_id"),
         "default_embedding_service_id": kb_row.get("default_embedding_service_id"),
+        "default_chat_service_name": kb_row.get("default_chat_service_name"),
+        "default_embedding_service_name": kb_row.get("default_embedding_service_name"),
+        "default_chat_service_version_id": kb_row.get("default_chat_service_version_id"),
+        "default_embedding_service_version_id": kb_row.get(
+            "default_embedding_service_version_id"
+        ),
         "status": kb_row.get("status"),
         "doc_count": kb_row.get("doc_count"),
     }

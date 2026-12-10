@@ -33,6 +33,10 @@ async def create_kb(
     default_inference_service: str = "",
     default_chat_service_id: str = "",
     default_embedding_service_id: str = "",
+    default_chat_service_name: str = "",
+    default_embedding_service_name: str = "",
+    default_chat_service_version_id: str = "",
+    default_embedding_service_version_id: str = "",
 ) -> dict[str, Any]:
     """INSERT a new knowledge_bases row and return it.
 
@@ -48,6 +52,10 @@ async def create_kb(
     `default_chat_service_id` / `default_embedding_service_id` 是推理服务
     版本 UUID（migration 015），问答/解析时经 Inference resolver 解析运行
     地址；空串落库为 NULL（未设置）。
+
+    `*_service_name` / `*_service_version_id`（migration 018）是建库时随
+    UUID 一起快照的展示名（resolver served_model_name）与版本 id
+    （model_version_id，仅落库追溯、不外发）；空串落库为 NULL。
     """
     if not embedding_model:
         raise ValueError("embedding_model is required (empty means unset)")
@@ -60,12 +68,19 @@ async def create_kb(
                  chunk_size, top_k, score_threshold, retrieval_mode,
                  default_inference_service,
                  default_chat_service_id, default_embedding_service_id,
+                 default_chat_service_name, default_embedding_service_name,
+                 default_chat_service_version_id,
+                 default_embedding_service_version_id,
                  status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active')
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+                    $10, $11, $12, $13, $14, $15, 'active')
             RETURNING id, tenant_id, name, description, embedding_model,
                       chunk_size, top_k, score_threshold, retrieval_mode,
                       default_inference_service,
                       default_chat_service_id, default_embedding_service_id,
+                      default_chat_service_name, default_embedding_service_name,
+                      default_chat_service_version_id,
+                      default_embedding_service_version_id,
                       status,
                       0 AS doc_count, created_at, updated_at, vector_store_id
             """,
@@ -80,6 +95,10 @@ async def create_kb(
             default_inference_service or None,
             default_chat_service_id or None,
             default_embedding_service_id or None,
+            default_chat_service_name or None,
+            default_embedding_service_name or None,
+            default_chat_service_version_id or None,
+            default_embedding_service_version_id or None,
         )
     return dict(row)
 
@@ -181,7 +200,10 @@ async def get_kb(
             SELECT id, tenant_id, name, description, embedding_model,
                    chunk_size, ocr_enabled, top_k, score_threshold, retrieval_mode,
                    default_inference_service, default_chat_service_id,
-                   default_embedding_service_id, status,
+                   default_embedding_service_id,
+                   default_chat_service_name, default_embedding_service_name,
+                   default_chat_service_version_id,
+                   default_embedding_service_version_id, status,
                    (SELECT count(*) FROM kb_documents d
                      WHERE d.kb_id = knowledge_bases.id
                        AND d.tenant_id = knowledge_bases.tenant_id
@@ -230,7 +252,10 @@ async def list_kbs(
                 SELECT id, tenant_id, name, description, embedding_model,
                        chunk_size, top_k, score_threshold, retrieval_mode,
                        default_inference_service, default_chat_service_id,
-                      default_embedding_service_id, status,
+                      default_embedding_service_id,
+                      default_chat_service_name, default_embedding_service_name,
+                      default_chat_service_version_id,
+                      default_embedding_service_version_id, status,
                        (SELECT count(*) FROM kb_documents d
                          WHERE d.kb_id = knowledge_bases.id
                            AND d.tenant_id = knowledge_bases.tenant_id
@@ -254,7 +279,10 @@ async def list_kbs(
                 SELECT id, tenant_id, name, description, embedding_model,
                        chunk_size, top_k, score_threshold, retrieval_mode,
                        default_inference_service, default_chat_service_id,
-                      default_embedding_service_id, status,
+                      default_embedding_service_id,
+                      default_chat_service_name, default_embedding_service_name,
+                      default_chat_service_version_id,
+                      default_embedding_service_version_id, status,
                        (SELECT count(*) FROM kb_documents d
                          WHERE d.kb_id = knowledge_bases.id
                            AND d.tenant_id = knowledge_bases.tenant_id
@@ -283,6 +311,8 @@ async def update_kb(
     description: str = "",
     default_chat_service_id: str = "",
     default_embedding_service_id: str = "",
+    default_chat_service_name: str = "",
+    default_chat_service_version_id: str = "",
 ) -> dict[str, Any] | None:
     """Update a knowledge_base's name/description (tenant-scoped, #054).
 
@@ -293,6 +323,10 @@ async def update_kb(
 
     `default_chat_service_id` / `default_embedding_service_id` 同为"空 =
     保持当前值"语义（推理服务版本 UUID，migration 015）。
+
+    `default_chat_service_name` / `default_chat_service_version_id`
+    （migration 018）随 chat UUID 变更一并快照，同样"空 = 保持"。
+    embedding 的 UUID 受护栏保护不切换，名称无需重快照，故不设参数。
 
     Returns the updated row, or None when the kb_id is not visible to this
     tenant (the explicit tenant filter hides cross-tenant rows, so
@@ -309,12 +343,19 @@ async def update_kb(
                        NULLIF($5, ''), default_chat_service_id),
                    default_embedding_service_id = COALESCE(
                        NULLIF($6, ''), default_embedding_service_id),
+                   default_chat_service_name = COALESCE(
+                       NULLIF($7, ''), default_chat_service_name),
+                   default_chat_service_version_id = COALESCE(
+                       NULLIF($8, ''), default_chat_service_version_id),
                    updated_at = now()
              WHERE id = $1 AND tenant_id = $4 AND status <> 'deleted'
             RETURNING id, tenant_id, name, description, embedding_model,
                       chunk_size, top_k, score_threshold, retrieval_mode,
                       default_inference_service, default_chat_service_id,
-                      default_embedding_service_id, status,
+                      default_embedding_service_id,
+                      default_chat_service_name, default_embedding_service_name,
+                      default_chat_service_version_id,
+                      default_embedding_service_version_id, status,
                       (SELECT count(*) FROM kb_documents d
                         WHERE d.kb_id = knowledge_bases.id
                           AND d.tenant_id = knowledge_bases.tenant_id
@@ -328,6 +369,8 @@ async def update_kb(
             uuid.UUID(tenant_id),
             default_chat_service_id,
             default_embedding_service_id,
+            default_chat_service_name,
+            default_chat_service_version_id,
         )
     return dict(row) if row else None
 
@@ -537,7 +580,10 @@ async def update_config_in_tx(
         RETURNING id, tenant_id, name, description, embedding_model,
                   chunk_size, ocr_enabled, top_k, score_threshold, retrieval_mode,
                   default_inference_service, default_chat_service_id,
-                  default_embedding_service_id, status,
+                  default_embedding_service_id,
+                  default_chat_service_name, default_embedding_service_name,
+                  default_chat_service_version_id,
+                  default_embedding_service_version_id, status,
                   (SELECT count(*) FROM kb_documents d
                     WHERE d.kb_id = knowledge_bases.id
                       AND d.tenant_id = knowledge_bases.tenant_id

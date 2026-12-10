@@ -24,13 +24,15 @@ data:
   # 向量库 Milvus（kb 自管 collection；凭据见 Secret）
   MILVUS_ADDR: "__KB_MILVUS_ADDR__"
   MILVUS_TIMEOUT: "10.0"
-  # 对象存储 RustFS（S3 兼容）：预签名统一 ani-rustfs-svc.ani-platform.svc.cluster.local:9000
-  # 前缀，该地址需与 RustFS HTTPS 证书 SAN 匹配（47 环境证书只签 *.ani-platform.svc
-  # 与 *.ani-platform.svc.cluster.local，裸服务名不在 SAN，会导致预签名 PUT
-  # 与 HeadObject 证书主机名校验失败）；自签 CA 经 ani-root-ca Secret 挂载，
-  # 并以 SSL_CERT_FILE 指向（见 Deployment env / volumeMounts）
+  # 对象存储 RustFS（S3 兼容）：预签名统一 ani-rustfs-svc.ani-platform:9000
+  # 前缀——必须与 console nginx /api/rustfs 代理重写的 Host 一致（代理侧
+  # proxy_set_header Host ani-rustfs-svc.ani-platform:9000，SigV4 签名含
+  # Host，host 不一致即 SignatureDoesNotMatch）；代理侧 proxy_ssl_verify
+  # off，故预签名 host 短名不要求出现在 RustFS 证书 SAN 中，仅绕过代理
+  # 直连 RustFS 的客户端才依赖证书 SAN 覆盖该短名。自签 CA 经 ani-root-ca
+  # Secret 挂载，并以 SSL_CERT_FILE 指向（见 Deployment env / volumeMounts）
   RUSTFS_ENDPOINT: ani-rustfs-svc.ani-platform.svc.cluster.local:9000
-  RUSTFS_PUBLIC_ENDPOINT: ani-rustfs-svc.ani-platform.svc.cluster.local:9000
+  RUSTFS_PUBLIC_ENDPOINT: ani-rustfs-svc.ani-platform:9000
   RUSTFS_SECURE: "true"
   RUSTFS_BUCKET: ani-kb-docs
   RUSTFS_REGION: us-east-1
@@ -253,6 +255,13 @@ spec:
       labels:
         app: rag-engine
     spec:
+      # 非 root（UID/GID 10001，与镜像内 app 用户一致）+ 只读根文件系统：
+      # 所有临时文件/缓存统一写 /tmp（emptyDir），代码/依赖目录不可写。
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 30
       # 私有仓库时取消注释并按现场准备拉取 Secret
@@ -265,6 +274,21 @@ spec:
           env:
             - name: SSL_CERT_FILE
               value: /etc/ani-ca/ca.crt
+            # 只读根文件系统下的可写路径收敛到 /tmp：
+            # TMPDIR 供 tempfile 使用；HOME/XDG_CACHE_HOME 供 docling 等
+            # 库的运行时缓存；PYTHONDONTWRITEBYTECODE 禁止写 /app 下
+            # __pycache__。
+            - name: TMPDIR
+              value: /tmp
+            - name: HOME
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
+            # HF/docling 模型缓存（transformers/huggingface_hub 默认写入该目录）
+            - name: HF_HOME
+              value: /tmp/.cache/hf
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
           envFrom:
             - configMapRef:
                 name: ani-rag-engine-config
@@ -302,13 +326,18 @@ spec:
               memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
             - name: ani-ca
               mountPath: /etc/ani-ca
               readOnly: true
+            - name: tmp
+              mountPath: /tmp
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: ani-ca
           secret:
             secretName: ani-root-ca
