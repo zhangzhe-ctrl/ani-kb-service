@@ -38,14 +38,6 @@ logger = logging.getLogger(__name__)
 # Plan step 8A: NO_RESULT_ANSWER matches legacy qa_service.py line 79.
 NO_RESULT_ANSWER = "未检索到与问题相关的内容，无法回答。"
 
-# Completion budget for the answer-generating Generate/GenerateStream calls.
-# The client default (2048) is sized for GPU-class throughput; on a CPU vLLM
-# (~10 tokens/s) 2048 tokens take ~200s, which blows both the rag-engine
-# total budget and the client deadline and loses the whole answer. 512 tokens
-# (~50s) keeps the round inside the deadline while still allowing a full
-# answer for RAG responses.
-ANSWER_MAX_TOKENS = 512
-
 
 # ── Streaming events (issue-038: Retrieve server-streaming RPC) ──────────────
 
@@ -201,7 +193,6 @@ class QueryOrchestrator:
             context=sources,
             history=history,
             inference_service_name=inference_service_name,
-            max_tokens=ANSWER_MAX_TOKENS,
             runtime_endpoint=generate_runtime_endpoint,
         )
 
@@ -312,7 +303,6 @@ class QueryOrchestrator:
             context=sources,
             history=history,
             inference_service_name=inference_service_name,
-            max_tokens=ANSWER_MAX_TOKENS,
             runtime_endpoint=generate_runtime_endpoint,
         ):
             content = str(tok.get("content", "") or "")

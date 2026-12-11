@@ -169,7 +169,7 @@ class RagEngineGRPCClient:
         context: list[dict[str, Any]] | None = None,
         history: list[dict[str, str]] | None = None,
         inference_service_name: str = "",
-        max_tokens: int = 2048,
+        max_tokens: int = 0,
         runtime_endpoint: str = "",
     ) -> dict[str, Any]:
         """Call Generate RPC.
@@ -207,7 +207,7 @@ class RagEngineGRPCClient:
         context: list[dict[str, Any]] | None = None,
         history: list[dict[str, str]] | None = None,
         inference_service_name: str = "",
-        max_tokens: int = 2048,
+        max_tokens: int = 0,
         runtime_endpoint: str = "",
     ) -> AsyncIterator[dict[str, Any]]:
         """Call GenerateStream RPC; async iterator of token dicts.

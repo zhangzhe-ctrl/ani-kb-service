@@ -33,12 +33,14 @@ call is made — equivalent to the old single-chunk path.
 """
 from __future__ import annotations
 
+import asyncio
 import functools
+import inspect
 import logging
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 from typing import Any, NoReturn
 
 from app.core.config import settings
@@ -77,6 +79,13 @@ LLM_TIMEOUT_SECONDS = 120.0
 # deadline so a round that would blow the deadline is skipped early and the
 # already-computed answer is returned instead.
 GENERATE_TOTAL_BUDGET_SECONDS = 110.0
+# Attempts per LLM call (initial + 2 retries) — replaces the openai SDK's
+# internal retry loop so every attempt draws from the shared end-to-end
+# deadline instead of reusing a fixed timeout per retry.
+LLM_MAX_ATTEMPTS = 3
+# A call attempt is only started when at least this much of the shared
+# deadline remains; below it, remaining retries cannot plausibly finish.
+MIN_CALL_TIMEOUT_SECONDS = 0.5
 # ASCII chars per token (English density; Plan §2.4). CJK chars are counted
 # individually — a CJK char is ~1 token for Qwen-family tokenizers, so the
 # old flat 4-chars-per-token estimate under-counted Chinese text by ~4x and
@@ -219,15 +228,41 @@ def _max_completion_tokens() -> int:
     return max(64, min(2048, budget))
 
 
-def _answer_reserve_tokens(max_tokens: int) -> int:
-    """Tokens reserved for the previous round's answer in refine prompts.
+def _refine_alloc(
+    question: str,
+    history: list[dict],
+    answer: str,
+    completion_reserve: int,
+) -> tuple[int, list[dict], str]:
+    """Single-pass refine allocation (review PR#9 复审 #3).
 
-    Refine rounds carry the previous answer inside the prompt; reserving a
-    slice of the completion budget (and truncating longer answers to it)
-    keeps ``messages + completion`` inside the window even on tiny dev
-    models. Production (32k) windows barely notice the reserve.
+    Allocates the window once across the previous answer, the trimmed
+    history and the current segment, in that priority order:
+
+    1. The previous answer is carried whole whenever it fits alongside at
+       least ``MIN_CONTEXT_TOKENS`` of segment space; only a genuinely
+       oversized answer is truncated.
+    2. History keeps the most recent messages within the remainder (minus
+       the minimal segment space) — no separate fixed fraction, so the
+       budget here and in the returned segment budget are consistent.
+    3. The segment budget is whatever is left after answer + history.
+
+    Returns ``(segment_budget, trimmed_history, answer_to_use)``.
     """
-    return max(64, max_tokens // 4)
+    base = (
+        settings.vllm_context_window
+        - completion_reserve
+        - CONTEXT_OVERHEAD_TOKENS
+        - TOKEN_SAFETY_MARGIN
+        - _estimate_tokens(question)
+        - MESSAGE_OVERHEAD_TOKENS
+    )
+    if _estimate_tokens(answer) > base - MIN_CONTEXT_TOKENS:
+        answer = _truncate_to_tokens(answer, max(0, base - MIN_CONTEXT_TOKENS))
+    rest = base - _estimate_tokens(answer)
+    trimmed_history = _truncate_history(history, max(0, rest - MIN_CONTEXT_TOKENS))
+    segment_budget = max(0, rest - _estimate_messages_tokens(trimmed_history))
+    return segment_budget, trimmed_history, answer
 
 
 @functools.lru_cache(maxsize=1)
@@ -358,6 +393,15 @@ def _close_quietly(client: Any) -> None:
         pass
 
 
+async def _aclose_all(clients: list[Any]) -> None:
+    """Best-effort close of cached AsyncOpenAI clients (shutdown path)."""
+    for client in clients:
+        try:
+            await client.close()
+        except Exception:  # noqa: BLE001, S110 — best-effort close
+            pass
+
+
 def _repack_context(context: list[dict], max_context_tokens: int) -> list[str]:
     """Split context texts into segments each fitting ``max_context_tokens``.
 
@@ -419,6 +463,7 @@ class GenerateRPCService:
         # thread, so concurrent first calls could otherwise build duplicate
         # clients and leak the loser's pool.
         self._clients: OrderedDict[str, Any] = OrderedDict()
+        self._aclients: OrderedDict[str, Any] = OrderedDict()
         self._lock = threading.Lock()
 
     def _make_client(self, runtime_endpoint: str = "") -> Any:
@@ -463,14 +508,52 @@ class GenerateRPCService:
         with self._lock:
             clients = list(self._clients.values())
             self._clients.clear()
+            aclients = list(self._aclients.values())
+            self._aclients.clear()
         for client in clients:
             _close_quietly(client)
+        if aclients:
+            try:
+                asyncio.run(_aclose_all(aclients))
+            except Exception:  # noqa: BLE001 — best-effort close (e.g. running loop)
+                pass
+
+    def _amake_client(self, runtime_endpoint: str = "") -> Any:
+        """Return a cached ``openai.AsyncOpenAI`` client for ``runtime_endpoint``.
+
+        Mirrors ``_make_client`` (same LRU cache and close discipline) for
+        the async streaming path: the upstream read must be an asyncio await
+        so RPC cancellation interrupts a blocked read directly (review PR#9
+        复审 #4).
+        """
+        base = _resolve_base(runtime_endpoint)
+        evicted: list[Any] = []
+        with self._lock:
+            client = self._aclients.get(base)
+            if client is not None:
+                self._aclients.move_to_end(base)
+            else:
+                import openai
+
+                client = openai.AsyncOpenAI(
+                    base_url=base,
+                    api_key=settings.vllm_api_key or "EMPTY",
+                    timeout=LLM_TIMEOUT_SECONDS,
+                )
+                self._aclients[base] = client
+                while len(self._aclients) > MAX_CACHED_CLIENTS:
+                    _, stale = self._aclients.popitem(last=False)
+                    evicted.append(stale)
+        for stale in evicted:
+            _close_quietly(stale)
+        return client
 
     def _max_context_tokens(
         self,
         question: str,
         history: list[dict],
         existing_answer: str = "",
+        completion_reserve: int | None = None,
     ) -> tuple[int, list[dict]]:
         """Compute the per-round context token budget + truncated history.
 
@@ -481,12 +564,20 @@ class GenerateRPCService:
         trimmed list — this is what keeps the *whole* message list under
         the window (the old char-based budget only counted context).
 
+        ``completion_reserve`` is the output budget actually sent to (or
+        left uncapped at) the backend for this call: an explicit caller
+        ``max_tokens`` when set, else the window-derived figure. Passing
+        the reserve in keeps ``messages + max_tokens`` inside the window
+        even when the caller requests a large explicit completion budget
+        (e.g. 3072 on a small window).
+
         Small dev models (1024-token) get a proportionally small budget;
         production (32k) windows keep the full context in one segment.
         """
         available = (
             settings.vllm_context_window
-            - _max_completion_tokens()
+            - (completion_reserve
+               if completion_reserve is not None else _max_completion_tokens())
             - CONTEXT_OVERHEAD_TOKENS
             - TOKEN_SAFETY_MARGIN
             - _estimate_tokens(question)
@@ -496,7 +587,10 @@ class GenerateRPCService:
         history_cap = max(0, available // 4)
         trimmed_history = _truncate_history(history, history_cap)
         ctx_budget = available - _estimate_messages_tokens(trimmed_history)
-        return max(MIN_CONTEXT_TOKENS, ctx_budget), trimmed_history
+        # No artificial floor: retrieved context is optional material — an
+        # explicit max_tokens close to the window must win (budget may drop
+        # below MIN_CONTEXT_TOKENS or to zero, review PR#9 复审 #1).
+        return max(0, ctx_budget), trimmed_history
 
     def _build_context_str(
         self,
@@ -580,32 +674,63 @@ class GenerateRPCService:
         messages: list[dict],
         max_tokens: int,
         model: str = "",
+        deadline: float | None = None,
     ) -> tuple[str, int, int]:
-        """Make a single LLM call and return (answer, input_tokens, output_tokens).
+        """Make a single LLM call, sharing the end-to-end deadline budget.
 
         Args:
             client: OpenAI-compatible client (base_url bound to the KB's
                 inference service endpoint).
             messages: Chat messages.
-            max_tokens: Max output tokens.
+            max_tokens: Max output tokens; ``<= 0`` means no cap — the
+                ``max_tokens`` parameter is omitted from the API call and
+                the LLM backend decides how much to generate.
             model: Per-request model name (served_model_name); empty falls
                 back to ``settings.vllm_model``.
+            deadline: Monotonic end-to-end deadline (``time.monotonic()``
+                based). Each attempt's HTTP timeout is the *remaining*
+                budget, and the SDK-level retries are replaced by this
+                loop so all attempts share the same budget (review PR#9
+                复审 #2: the openai SDK reuses the same timeout on every
+                retry, so its internal retries cannot be deadline-aware).
+                ``None`` leaves the client's fixed timeout.
 
         Raises:
-            TimeoutError: vLLM timed out.
+            TimeoutError: deadline exhausted or vLLM timed out.
             RuntimeError: vLLM unavailable / 5xx error.
-            LLMRequestError: vLLM rejected the request (4xx).
+            LLMRequestError: vLLM rejected the request (4xx, no retry).
         """
-        try:
-            response = client.chat.completions.create(
-                model=model or settings.vllm_model,
-                messages=messages,
-                max_tokens=max_tokens,
-            )
-        except TimeoutError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            _map_openai_exception(exc)
+        kwargs: dict[str, Any] = {
+            "model": model or settings.vllm_model,
+            "messages": messages,
+        }
+        if max_tokens > 0:
+            kwargs["max_tokens"] = max_tokens
+        for attempt in range(LLM_MAX_ATTEMPTS):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= MIN_CALL_TIMEOUT_SECONDS:
+                    raise TimeoutError(
+                        "LLM deadline exhausted before call "
+                        f"(attempt {attempt + 1}/{LLM_MAX_ATTEMPTS})"
+                    )
+                kwargs["timeout"] = remaining
+            try:
+                response = self._create_once(client, kwargs)
+                break
+            except (TimeoutError, RuntimeError):
+                # Timeout / connection / 5xx are retryable (the SDK's
+                # default behaviour), but each attempt pays for itself out
+                # of the shared deadline; a 4xx (LLMRequestError) is not
+                # retried and surfaces immediately.
+                if attempt == LLM_MAX_ATTEMPTS - 1:
+                    raise
+                logger.warning(
+                    "generate: LLM attempt %d/%d failed, retrying within "
+                    "the shared deadline",
+                    attempt + 1,
+                    LLM_MAX_ATTEMPTS,
+                )
 
         answer = ""
         if response.choices:
@@ -617,6 +742,14 @@ class GenerateRPCService:
             output_tokens = response.usage.completion_tokens or 0
         return answer, input_tokens, output_tokens
 
+    @staticmethod
+    def _create_once(client: Any, kwargs: dict[str, Any]) -> Any:
+        """One SDK call attempt with the openai exception mapping applied."""
+        try:
+            return client.chat.completions.create(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            _map_openai_exception(exc)  # always raises
+
     def generate(
         self,
         question: str,
@@ -624,8 +757,9 @@ class GenerateRPCService:
         context: list[dict],
         history: list[dict],
         inference_service_name: str = "",
-        max_tokens: int = 2048,
+        max_tokens: int = 0,
         runtime_endpoint: str = "",
+        total_budget_seconds: float | None = None,
     ) -> dict:
         """Run LLM completion with CompactAndRefine multi-round synthesis.
 
@@ -645,11 +779,20 @@ class GenerateRPCService:
             history: Chat history (includes current-turn user message).
             inference_service_name: Per-request model name (served_model_name);
                 empty falls back to the default ``settings.vllm_model``.
-            max_tokens: Max output tokens per round.
+            max_tokens: Max output tokens per round; ``0`` (default) means no
+                cap — the ``max_tokens`` parameter is omitted from the API
+                call and the LLM backend decides how much to generate. A
+                positive value overrides the backend default.
             runtime_endpoint: Cluster endpoint of the KB owner's inference
                 service (``GenerateRequest.runtime_endpoint``), already
                 tenant-scoped. **Required** (R4-b fail-fast) — empty raises
                 ``MissingRuntimeEndpoint`` (mapped to INVALID_ARGUMENT).
+            total_budget_seconds: Caller's actual remaining RPC deadline
+                (review PR#9 复审 #2) — the gRPC server passes
+                ``context.time_remaining()`` here so the first round,
+                refine rounds and retries all share the caller's budget.
+                ``None`` (direct calls / tests) falls back to
+                ``GENERATE_TOTAL_BUDGET_SECONDS``.
 
         Returns:
             ``{"answer", "input_tokens", "output_tokens", "session_id"}``.
@@ -660,13 +803,31 @@ class GenerateRPCService:
             MissingRuntimeEndpoint: no ``runtime_endpoint`` (→ INVALID_ARGUMENT).
         """
         client = self._make_client(runtime_endpoint)
-        max_tokens = min(max_tokens, _max_completion_tokens())
+
+        # Prompt-packing reserve: the caller's explicit cap when set, else
+        # the window-derived completion figure (the API call itself stays
+        # uncapped when unset). The explicit cap participates in every
+        # round's prompt budget so ``messages + max_tokens`` can never
+        # overflow the window (review P2).
+        reserve_budget = max_tokens if max_tokens > 0 else _max_completion_tokens()
+
+        # End-to-end wall-clock budget for the whole multi-round generate,
+        # set BEFORE the first model call. With a caller deadline the first
+        # round may legitimately use most of it (a slow model that finishes
+        # inside the outer budget must still return its answer, review
+        # PR#9 复审 #2).
+        budget_seconds = (
+            total_budget_seconds
+            if total_budget_seconds is not None
+            else GENERATE_TOTAL_BUDGET_SECONDS
+        )
+        deadline = time.monotonic() + budget_seconds
 
         # Dynamic per-round budget: window − completion − overhead −
         # question − history (capped) − safety. Refine rounds re-budget
         # with the previous answer's cost so prompts never overflow.
         first_budget, trimmed_history = self._max_context_tokens(
-            question, history
+            question, history, completion_reserve=reserve_budget
         )
         segments = _repack_context(context, first_budget)
 
@@ -678,6 +839,7 @@ class GenerateRPCService:
             answer, input_tokens, output_tokens = self._call_llm(
                 client, messages, max_tokens,
                 model=inference_service_name,
+                deadline=deadline,
             )
             return {
                 "answer": answer,
@@ -694,38 +856,47 @@ class GenerateRPCService:
             ),
             max_tokens,
             model=inference_service_name,
+            deadline=deadline,
         )
 
         # Refine rounds: for each subsequent segment, refine the answer.
-        # Total wall-clock budget: stop refining (keep the current answer)
-        # when the next round would risk blowing the kb-service client's
-        # fixed 120s Generate deadline — a partial answer beats losing the
-        # whole response to DEADLINE_EXCEEDED.
-        deadline = time.monotonic() + GENERATE_TOTAL_BUDGET_SECONDS
-        answer_cap = _answer_reserve_tokens(max_tokens)
-        for round_no, segment in enumerate(segments[1:], start=2):
-            if time.monotonic() >= deadline:
+        # A round that would blow the caller's deadline is skipped — a
+        # partial answer beats losing the whole response to
+        # DEADLINE_EXCEEDED. Segments too large for a round's refine budget
+        # are re-split at the actually-consumed position and their tail
+        # continues into later rounds (review PR#9 复审 #3B: the old tail
+        # truncation silently dropped unretrieved context).
+        pending: list[str] = list(segments[1:])
+        round_no = 1
+        while pending:
+            if deadline - time.monotonic() <= MIN_CALL_TIMEOUT_SECONDS:
                 logger.warning(
-                    "generate: total budget %.0fs exhausted before refine "
-                    "round %d/%d; returning current answer",
-                    GENERATE_TOTAL_BUDGET_SECONDS,
-                    round_no,
-                    len(segments),
+                    "generate: budget %.0fs exhausted before refine "
+                    "round %d; returning current answer",
+                    budget_seconds,
+                    round_no + 1,
                 )
                 break
-            if _estimate_tokens(answer) > answer_cap:
-                answer = _truncate_to_tokens(answer, answer_cap)
-            refine_budget, refine_history = self._max_context_tokens(
-                question, history, answer
+            segment = pending.pop(0)
+            round_no += 1
+            refine_budget, refine_history, carried_answer = _refine_alloc(
+                question, history, answer, reserve_budget
             )
-            segment = _truncate_to_tokens(segment, refine_budget)
+            if _estimate_tokens(segment) > refine_budget:
+                # Re-split at this round's budget; the tail stays pending.
+                parts = _repack_context(
+                    [{"content": segment}], max(1, refine_budget)
+                )
+                segment, tail = parts[0], parts[1:]
+                pending[:0] = tail
             answer, in_tok, out_tok = self._call_llm(
                 client,
                 self._build_refine_messages(
-                    question, segment, answer, refine_history
+                    question, segment, carried_answer, refine_history
                 ),
                 max_tokens,
                 model=inference_service_name,
+                deadline=deadline,
             )
             input_tokens += in_tok
             output_tokens += out_tok
@@ -737,16 +908,16 @@ class GenerateRPCService:
             "session_id": session_id,
         }
 
-    def generate_stream(
+    async def generate_stream(
         self,
         question: str,
         session_id: str,
         context: list[dict],
         history: list[dict],
         inference_service_name: str = "",
-        max_tokens: int = 2048,
+        max_tokens: int = 0,
         runtime_endpoint: str = "",
-    ) -> Iterator[dict]:
+    ) -> AsyncIterator[dict]:
         """Stream LLM tokens (Plan §2.4 GenerateStream).
 
         Streaming does NOT use multi-round refine — it makes a single LLM
@@ -755,11 +926,21 @@ class GenerateRPCService:
         uses a single ``CompactAndRefine`` call (streaming refine is not
         supported by LlamaIndex either).
 
+        Async on purpose (review PR#9 复审 #4): the upstream HTTP read is
+        an asyncio await, so RPC cancellation (closing this generator)
+        interrupts a blocked read directly and the ``finally`` below closes
+        the upstream response — a background thread polling between tokens
+        cannot do that.
+
         Yields dict events:
           ``{"content": str, "done": False}`` for each token chunk.
           ``{"content": "", "done": True, "input_tokens": int, "output_tokens": int}``
           as the final event (usage from the last chunk via
           ``stream_options={"include_usage": True}``).
+
+        ``max_tokens=0`` (default) means no completion cap — the parameter
+        is omitted from the API call and the LLM backend decides; a positive
+        value overrides the backend default.
 
         ``runtime_endpoint`` is the KB owner's tenant-scoped inference
         service cluster endpoint. **Required** (R4-b fail-fast) — empty
@@ -767,40 +948,57 @@ class GenerateRPCService:
         """
         # Single-round budget (same formula as generate's first round);
         # context is truncated to it and history to its cap so the whole
-        # message list fits the window.
-        budget, trimmed_history = self._max_context_tokens(question, history)
+        # message list fits the window. An explicit max_tokens participates
+        # in the budget (same rule as generate, review P2).
+        reserve_budget = max_tokens if max_tokens > 0 else _max_completion_tokens()
+        budget, trimmed_history = self._max_context_tokens(
+            question, history, completion_reserve=reserve_budget
+        )
         context_str = self._build_context_str(
             context, question, history, budget
         )
         messages = self._build_initial_messages(
             question, context_str, trimmed_history
         )
-        client = self._make_client(runtime_endpoint)
-        max_tokens = min(max_tokens, _max_completion_tokens())
+        client = self._amake_client(runtime_endpoint)
 
-        def _open_stream(c: Any) -> Any:
-            return c.chat.completions.create(
-                model=inference_service_name or settings.vllm_model,
-                messages=messages,
-                max_tokens=max_tokens,
-                stream=True,
-                stream_options={"include_usage": True},
-            )
+        kwargs: dict[str, Any] = {
+            "model": inference_service_name or settings.vllm_model,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if max_tokens > 0:
+            kwargs["max_tokens"] = max_tokens
 
         try:
-            stream = _open_stream(client)
+            stream = await client.chat.completions.create(**kwargs)
         except TimeoutError:
             raise
         except Exception as exc:  # noqa: BLE001
             _map_openai_exception(exc)
 
-        for chunk in stream:
-            if chunk.choices and chunk.choices[0].delta.content:
-                yield {"content": chunk.choices[0].delta.content, "done": False}
-            if chunk.usage:
-                yield {
-                    "content": "",
-                    "done": True,
-                    "input_tokens": chunk.usage.prompt_tokens or 0,
-                    "output_tokens": chunk.usage.completion_tokens or 0,
-                }
+        # Close the upstream HTTP stream when the generator ends — including
+        # early termination (RPC cancelled / consumer abandons iteration
+        # raises GeneratorExit here). The openai SDK otherwise leaves the
+        # httpx response to GC.
+        try:
+            async for chunk in stream:
+                if chunk.choices and chunk.choices[0].delta.content:
+                    yield {"content": chunk.choices[0].delta.content, "done": False}
+                if chunk.usage:
+                    yield {
+                        "content": "",
+                        "done": True,
+                        "input_tokens": chunk.usage.prompt_tokens or 0,
+                        "output_tokens": chunk.usage.completion_tokens or 0,
+                    }
+        finally:
+            closer = getattr(stream, "aclose", None) or getattr(stream, "close", None)
+            if callable(closer):
+                try:
+                    outcome = closer()
+                    if inspect.isawaitable(outcome):
+                        await outcome
+                except Exception:  # noqa: BLE001 — best-effort close
+                    pass

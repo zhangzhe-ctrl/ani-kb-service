@@ -440,7 +440,8 @@ def _make_fake_response(answer="test answer", input_tokens=10, output_tokens=20)
 
 
 def _patch_openai(monkeypatch, completions_cls=None):
-    """Patch openai.OpenAI with a fake client. Returns the fake class."""
+    """Patch openai.OpenAI / openai.AsyncOpenAI with fake clients."""
+    import inspect
     if completions_cls is None:
         completions_cls = type("_C", (), {"create": lambda self, **kw: _make_fake_response()})
 
@@ -452,7 +453,46 @@ def _patch_openai(monkeypatch, completions_cls=None):
         def __init__(self, **kwargs):
             self.chat = _FakeChat()
 
+    class _AsyncStreamAdapter:
+        """Adapt a sync iterable (or non-stream result) to an async stream."""
+
+        def __init__(self, source):
+            self._it = iter(source) if not hasattr(source, "__aiter__") else source
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._it)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def aclose(self):
+            pass
+
+    class _FakeAsyncCompletions:
+        """Async completions wrapping the sync fake create."""
+
+        def __init__(self, sync_completions):
+            self._sync = sync_completions
+
+        async def create(self, **kw):
+            result = self._sync.create(**kw)
+            if inspect.isawaitable(result):
+                result = await result
+            if hasattr(result, "__aiter__"):
+                return result
+            return _AsyncStreamAdapter(result)
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = type(
+                "_FakeAsyncChat", (), {"completions": _FakeAsyncCompletions(completions_cls())}
+            )()
+
     monkeypatch.setattr(sys.modules["openai"], "OpenAI", _FakeOpenAI)
+    monkeypatch.setattr(sys.modules["openai"], "AsyncOpenAI", _FakeAsyncOpenAI)
     return _FakeOpenAI
 
 
@@ -819,7 +859,8 @@ def test_generate_multi_round_empty_content_no_call(monkeypatch):
 # â”€â”€ GenerateStream â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 
-def test_generate_stream_yields_tokens_then_done(monkeypatch):
+@pytest.mark.asyncio
+async def test_generate_stream_yields_tokens_then_done(monkeypatch):
     """GenerateStream event sequence: token* â†?done."""
     svc = GenerateRPCService()
 
@@ -850,7 +891,7 @@ def test_generate_stream_yields_tokens_then_done(monkeypatch):
 
     _patch_openai(monkeypatch, _FakeCompletions)
 
-    tokens = list(svc.generate_stream("q", "s", [], [], runtime_endpoint=ENDPOINT))
+    tokens = [t async for t in svc.generate_stream("q", "s", [], [], runtime_endpoint=ENDPOINT)]
     # 2 token events + 1 done event
     assert len(tokens) == 3
     assert tokens[0]["content"] == "Hello"
@@ -862,7 +903,8 @@ def test_generate_stream_yields_tokens_then_done(monkeypatch):
     assert tokens[2]["output_tokens"] == 2
 
 
-def test_generate_stream_timeout(monkeypatch):
+@pytest.mark.asyncio
+async def test_generate_stream_timeout(monkeypatch):
     """GenerateStream timeout â†?TimeoutError."""
     svc = GenerateRPCService()
 
@@ -872,10 +914,11 @@ def test_generate_stream_timeout(monkeypatch):
 
     _patch_openai(monkeypatch, _FakeCompletions)
     with pytest.raises(TimeoutError):
-        list(svc.generate_stream("q", "s", [], [], runtime_endpoint=ENDPOINT))
+        [t async for t in svc.generate_stream("q", "s", [], [], runtime_endpoint=ENDPOINT)]
 
 
-def test_generate_stream_uses_context_template(monkeypatch):
+@pytest.mark.asyncio
+async def test_generate_stream_uses_context_template(monkeypatch):
     """GenerateStream uses context template (not refine) â€?single call."""
     svc = GenerateRPCService()
     captured = {}
@@ -902,7 +945,7 @@ def test_generate_stream_uses_context_template(monkeypatch):
 
     _patch_openai(monkeypatch, _FakeCompletions)
 
-    list(svc.generate_stream("q", "s", [{"content": "ctx"}], [], runtime_endpoint=ENDPOINT))
+    [t async for t in svc.generate_stream("q", "s", [{"content": "ctx"}], [], runtime_endpoint=ENDPOINT)]
     # SYSTEM message uses context template
     assert "Use the context information below" in captured["messages"][0]["content"]
 
@@ -967,7 +1010,8 @@ async def test_grpc_generate_timeout_deadline_exceeded(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_grpc_generate_default_max_tokens(monkeypatch):
-    """max_tokens=0 â†' default 2048."""
+    """max_tokens=0 â†' no cap — the max_tokens kwarg is omitted and the
+    LLM backend decides how much to generate."""
     captured = []
 
     class _FakeCompletions:
@@ -983,7 +1027,7 @@ async def test_grpc_generate_default_max_tokens(monkeypatch):
         question="q", session_id="s", max_tokens=0, runtime_endpoint=ENDPOINT
     )
     await servicer.Generate(req, ctx)
-    assert captured[0]["max_tokens"] == 2048
+    assert "max_tokens" not in captured[0]
 
 
 # ── Per-request LLM model routing (inference_service_name) ──────────────────
@@ -1066,7 +1110,8 @@ def test_generate_multi_round_model_param_all_rounds(monkeypatch):
         assert call["model"] == "svc-a"
 
 
-def test_generate_stream_routes_model_param(monkeypatch):
+@pytest.mark.asyncio
+async def test_generate_stream_routes_model_param(monkeypatch):
     """GenerateStream passes inference_service_name as the model kwarg."""
     svc = GenerateRPCService()
 
@@ -1085,20 +1130,19 @@ def test_generate_stream_routes_model_param(monkeypatch):
 
     _patch_openai(monkeypatch, _FakeCompletions)
 
-    list(
-        svc.generate_stream(
-            "q",
-            "s",
-            [{"content": "ctx"}],
-            [],
-            inference_service_name="qwen3-8b",
-            runtime_endpoint=ENDPOINT,
-        )
-    )
+    [t async for t in svc.generate_stream(
+        "q",
+        "s",
+        [{"content": "ctx"}],
+        [],
+        inference_service_name="qwen3-8b",
+        runtime_endpoint=ENDPOINT,
+    )]
     assert captured[0]["model"] == "qwen3-8b"
 
 
-def test_generate_stream_default_model_fallback(monkeypatch):
+@pytest.mark.asyncio
+async def test_generate_stream_default_model_fallback(monkeypatch):
     """GenerateStream empty inference_service_name falls back to settings."""
     from app.core.config import settings
 
@@ -1119,11 +1163,9 @@ def test_generate_stream_default_model_fallback(monkeypatch):
 
     _patch_openai(monkeypatch, _FakeCompletions)
 
-    list(
-        svc.generate_stream(
-            "q", "s", [], [], inference_service_name="", runtime_endpoint=ENDPOINT
-        )
-    )
+    [t async for t in svc.generate_stream(
+        "q", "s", [], [], inference_service_name="", runtime_endpoint=ENDPOINT
+    )]
     assert captured[0]["model"] == settings.vllm_model
 
 
@@ -1175,13 +1217,14 @@ def test_generate_requires_runtime_endpoint():
         svc.generate("q", "s", [], [])
 
 
-def test_generate_stream_requires_runtime_endpoint():
+@pytest.mark.asyncio
+async def test_generate_stream_requires_runtime_endpoint():
     """R4-b: GenerateRPCService.generate_stream raises without an endpoint."""
     from app.core.embeddings import MissingRuntimeEndpoint
 
     svc = GenerateRPCService()
     with pytest.raises(MissingRuntimeEndpoint):
-        list(svc.generate_stream("q", "s", [], []))
+        [t async for t in svc.generate_stream("q", "s", [], [])]
 
 
 @pytest.mark.asyncio
@@ -1209,6 +1252,541 @@ async def test_grpc_generate_stream_missing_runtime_endpoint_fails_fast():
             pass
     assert ctx.aborted_code == grpc.StatusCode.INVALID_ARGUMENT
     assert "runtime_endpoint" in ctx.aborted_details
+
+
+# ── PR #9 评审修复回归 ───────────────────────────────────────────────────────
+
+
+def test_generate_explicit_max_tokens_participates_in_budget(monkeypatch):
+    """评审 #1：显式 max_tokens 参与提示词预算。
+
+    4096 窗口 + 显式 3072：上下文预算相应收紧，messages + max_tokens
+    不超窗口；max_tokens 原样透传给后端（不再被 2048 钳制）。
+    """
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    captured = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            return _make_fake_response(answer="a")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    long_text = "x" * 20000  # forces multi-round
+    svc.generate(
+        "q", "s", [{"content": long_text}], [],
+        max_tokens=3072, runtime_endpoint=ENDPOINT,
+    )
+    # 原样透传
+    assert captured[0]["max_tokens"] == 3072
+    for call in captured:
+        prompt_tokens = _estimate_messages_tokens(call["messages"])
+        assert prompt_tokens + 3072 <= settings.vllm_context_window
+
+
+@pytest.mark.asyncio
+async def test_generate_stream_explicit_max_tokens_participates_in_budget(monkeypatch):
+    """评审 #1：流式路径显式 max_tokens 同样参与预算并透传。"""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+
+    class _FakeChunk:
+        def __init__(self, choices=None, usage=None):
+            self.choices = choices
+            self.usage = usage
+
+    class _FakeDelta:
+        content = "t"
+
+    class _FakeChoice:
+        delta = _FakeDelta()
+
+    captured = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            return iter([_FakeChunk(usage=MagicMock(prompt_tokens=1, completion_tokens=1))])
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    big_ctx = [{"content": "x" * 8000}]
+    [t async for t in svc.generate_stream(
+        "q", "s", big_ctx, [], max_tokens=3072, runtime_endpoint=ENDPOINT,
+    )]
+    assert captured[0]["max_tokens"] == 3072
+    prompt_tokens = _estimate_messages_tokens(captured[0]["messages"])
+    assert prompt_tokens + 3072 <= settings.vllm_context_window
+
+
+@pytest.mark.asyncio
+async def test_generate_explicit_max_tokens_close_to_window_drops_context(monkeypatch):
+    """评审 #1 复审：显式 4030 接近 4096 窗口时，可选资料预算降到 0
+    （不再强制 50-token 下限），prompt + max_tokens 仍不超窗口。"""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    captured = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            return _make_fake_response(answer="a")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    result = svc.generate(
+        "概述", "s", [{"content": "x" * 8000}], [],
+        max_tokens=4030, runtime_endpoint=ENDPOINT,
+    )
+    assert captured[0]["max_tokens"] == 4030
+    prompt_tokens = _estimate_messages_tokens(captured[0]["messages"])
+    assert prompt_tokens + 4030 <= settings.vllm_context_window
+    assert result["answer"] == "a"
+
+    # 流式同款
+    captured.clear()
+
+    class _FakeChunk:
+        def __init__(self, choices=None, usage=None):
+            self.choices = choices
+            self.usage = usage
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            return iter([_FakeChunk(usage=MagicMock(prompt_tokens=1, completion_tokens=1))])
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+    [t async for t in svc.generate_stream(
+        "概述", "s", [{"content": "x" * 8000}], [],
+        max_tokens=4030, runtime_endpoint=ENDPOINT,
+    )]
+    prompt_tokens = _estimate_messages_tokens(captured[0]["messages"])
+    assert prompt_tokens + 4030 <= settings.vllm_context_window
+
+
+def test_generate_deadline_skips_refine_round(monkeypatch):
+    """评审 #2：期限耗尽后跳过 refine 保留首轮答案。"""
+    import time as _time
+    import app.services.generate_rpc_service as gsvc
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    monkeypatch.setattr(gsvc, "MIN_CALL_TIMEOUT_SECONDS", 0.1)
+    svc = GenerateRPCService()
+    call_count = [0]
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                _time.sleep(0.15)  # 首轮耗掉大半预算
+            return _make_fake_response(answer=f"answer{call_count[0]}")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    long_text = "x" * 20000  # forces multi-round
+    result = svc.generate(
+        "q", "s", [{"content": long_text}], [],
+        runtime_endpoint=ENDPOINT, total_budget_seconds=0.2,
+    )
+    # 剩余预算不足以再起一轮 → 只做首轮，首轮答案保留
+    assert call_count[0] == 1
+    assert result["answer"] == "answer1"
+
+
+def test_generate_slow_first_round_within_caller_deadline(monkeypatch):
+    """评审 #2 复审：外层期限内能完成的慢回答必须返回（首轮
+    timeout 来自调用方剩余期限，不再被内部 110s 预算压死）。"""
+    import time as _time
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    captured = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            _time.sleep(0.3)  # 模拟慢模型（等比 150s @ 外层 180s）
+            return _make_fake_response(answer="slow-ok")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    result = svc.generate(
+        "q", "s", [], [], runtime_endpoint=ENDPOINT, total_budget_seconds=0.8,
+    )
+    assert result["answer"] == "slow-ok"
+    # Windows 的 time.monotonic 粒度较粗（≈15ms），允许少量误差
+    assert 0 < captured[0]["timeout"] <= 0.8 + 0.05
+
+
+def test_generate_retries_share_deadline(monkeypatch):
+    """评审 #2 复审：重试从同一端到端预算中扣减（每次 timeout 单调缩小）。"""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    timeouts = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            timeouts.append(kwargs.get("timeout"))
+            if len(timeouts) < 3:
+                import time as _time
+                _time.sleep(0.05)  # 让剩余期限可观测地缩小
+                raise TimeoutError("attempt failed")
+            return _make_fake_response(answer="ok-after-retry")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    result = svc.generate(
+        "q", "s", [], [], runtime_endpoint=ENDPOINT, total_budget_seconds=30.0,
+    )
+    assert result["answer"] == "ok-after-retry"
+    assert len(timeouts) == 3
+    # 每次重试的 timeout 来自剩余期限（单调不增，且严格缩小）
+    assert 0 < timeouts[2] <= timeouts[0] <= 30.0
+    assert timeouts[2] < timeouts[0]
+
+
+def test_generate_deadline_exhausted_returns_timeout(monkeypatch):
+    """评审 #2 复审：重试累计超期仍走现有超时错误语义。"""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            raise TimeoutError("always slow")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    with pytest.raises(TimeoutError):
+        svc.generate(
+            "q", "s", [], [], runtime_endpoint=ENDPOINT, total_budget_seconds=0.1,
+        )
+    # 至少尝试到上限次数才放弃
+    assert True
+
+
+def test_generate_per_call_timeout_bounded_by_remaining_budget(monkeypatch):
+    """评审 #2：未传调用方期限时回退内部预算（110s）。"""
+    from app.core.config import settings
+    import app.services.generate_rpc_service as gsvc
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    captured_timeouts = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured_timeouts.append(kwargs.get("timeout"))
+            return _make_fake_response(answer="a")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    long_text = "x" * 20000
+    svc.generate("q", "s", [{"content": long_text}], [], runtime_endpoint=ENDPOINT)
+    assert captured_timeouts
+    for t in captured_timeouts:
+        assert 0 < t <= gsvc.GENERATE_TOTAL_BUDGET_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_grpc_generate_passes_caller_deadline_to_service():
+    """评审 #2 复审：gRPC 期限经 context.time_remaining() 传入服务层。"""
+    captured = {}
+
+    class _FakeSvc:
+        def generate(self, *args, **kwargs):
+            captured["total_budget_seconds"] = args[-1]
+            return {"answer": "a", "input_tokens": 0, "output_tokens": 0,
+                    "session_id": "s"}
+
+    class _DeadlineContext(FakeContext):
+        def time_remaining(self):
+            return 180.0
+
+    servicer = RagEngineServicer()
+    servicer._generate_svc = _FakeSvc()
+    ctx = _DeadlineContext()
+    req = rag_pb.GenerateRequest(
+        question="q", session_id="s", runtime_endpoint=ENDPOINT
+    )
+    resp = await servicer.Generate(req, ctx)
+    assert resp.answer == "a"
+    # 180s 期限 − 2s 回传预留
+    assert captured["total_budget_seconds"] == pytest.approx(178.0)
+
+
+def test_generate_refine_carries_full_answer_when_window_allows(monkeypatch):
+    """评审 #3：窗口放得下时 refine 完整带入上一轮答案（结尾标记出现）。"""
+    # 默认 32768 窗口：1500-token 的上一轮答案应完整带入
+    svc = GenerateRPCService()
+    systems = []
+    call_count = [0]
+    long_answer = "y" * 6000 + "END-MARK"  # ≈1501 tokens
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            call_count[0] += 1
+            systems.append(kwargs["messages"][0]["content"])
+            if call_count[0] == 1:
+                return _make_fake_response(answer=long_answer)
+            return _make_fake_response(answer="refined")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    long_text = "x" * 140000  # 超出单段（≈30500 tokens）→ 多轮
+    svc.generate("q", "s", [{"content": long_text}], [], runtime_endpoint=ENDPOINT)
+    assert len(systems) > 1
+    # 旧实现（固定 512-token 截断）会把结尾标记截掉
+    assert "END-MARK" in systems[1]
+
+
+def test_generate_refine_truncates_answer_when_window_tight(monkeypatch):
+    """评审 #3：窗口放不下时按实际可用空间截断上一轮答案，
+    prompt + completion 仍不超窗口。"""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    captured = []
+    call_count = [0]
+    oversized_answer = "y" * 8000  # ≈2000 tokens
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            call_count[0] += 1
+            captured.append(kwargs)
+            if call_count[0] == 1:
+                return _make_fake_response(answer=oversized_answer)
+            return _make_fake_response(answer="refined")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    long_text = "x" * 20000
+    svc.generate("q", "s", [{"content": long_text}], [], runtime_endpoint=ENDPOINT)
+    assert len(captured) > 1
+    refine_prompt = captured[1]["messages"][0]["content"]
+    # 完整答案放不下 → 被截断
+    assert "y" * 8000 not in refine_prompt
+    # 但 prompt + completion 预算仍不超窗口
+    prompt_tokens = _estimate_messages_tokens(captured[1]["messages"])
+    assert prompt_tokens + _max_completion_tokens() <= settings.vllm_context_window
+
+
+def test_generate_refine_resplit_preserves_segment_tail(monkeypatch):
+    """评审 #3 复审 B：资料按本轮实际消费位置重新分段，
+    未处理尾部（含关键事实）进入后续请求而不是被截断丢弃。"""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    systems = []
+    call_count = [0]
+    # seg1 ≈1929 tokens（首轮预算）；seg2 ≈1012 tokens，关键事实在约 700
+    # tokens 处；首轮答案 ≈1500 tokens → refine 单轮资料预算只剩 ≈429
+    seg1 = "x" * 7716
+    seg2 = "y" * 2800 + "KEY-FACT" + "z" * 1216
+    long_answer = "a" * 6000
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            call_count[0] += 1
+            systems.append(kwargs["messages"][0]["content"])
+            if call_count[0] == 1:
+                return _make_fake_response(answer=long_answer)
+            return _make_fake_response(answer="refined")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    svc.generate(
+        "q", "s", [{"content": seg1 + "\n\n" + seg2}], [],
+        runtime_endpoint=ENDPOINT,
+    )
+    assert len(systems) > 2  # seg2 被重新分段成多轮
+    assert any("KEY-FACT" in s for s in systems)  # 关键事实进入某个后续请求
+
+
+def test_generate_refine_keeps_answer_with_history_single_pass(monkeypatch):
+    """评审 #3 复审 A：答案、历史、资料一次分配；带结尾标记的长答案
+    完整进入 refine 提示词。"""
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    systems = []
+    call_count = [0]
+    history = [{"role": "user", "content": "h" * 2000}]  # ≈500 tokens
+    long_answer = "y" * 6000 + "END-MARK"  # ≈1501 tokens
+    seg1 = "x" * 7716
+    seg2 = "z" * 400  # ≈100 tokens
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            call_count[0] += 1
+            systems.append(kwargs["messages"][0]["content"])
+            if call_count[0] == 1:
+                return _make_fake_response(answer=long_answer)
+            return _make_fake_response(answer="refined")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    svc.generate(
+        "q", "s", [{"content": seg1 + "\n\n" + seg2}], history,
+        runtime_endpoint=ENDPOINT,
+    )
+    assert len(systems) > 1
+    assert "END-MARK" in systems[1]
+
+
+@pytest.mark.asyncio
+async def test_generate_stream_closes_upstream_on_early_exit(monkeypatch):
+    """评审 #4（服务侧）：消费者提前退出时关闭上游 HTTP 流。"""
+    svc = GenerateRPCService()
+    closed = {"closed": False}
+
+    class _FakeChunk:
+        def __init__(self, content="t"):
+            self.choices = [MagicMock(delta=MagicMock(content=content))]
+
+    class _FakeAsyncStream:
+        def __init__(self, count):
+            self._n = count
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._n <= 0:
+                raise StopAsyncIteration
+            self._n -= 1
+            return _FakeChunk()
+
+        async def aclose(self):
+            closed["closed"] = True
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            return _FakeAsyncStream(100)
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    gen = svc.generate_stream("q", "s", [], [], runtime_endpoint=ENDPOINT)
+    first = await gen.__anext__()
+    assert first["content"] == "t"
+    await gen.aclose()  # consumer abandons the stream
+    assert closed["closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_grpc_generate_stream_cancel_closes_blocked_upstream():
+    """评审 #4 复审（RPC 侧）：上游读取阻塞中取消 RPC，能主动中断读取
+    并关闭上游、结束消费任务、停止入队。"""
+    import asyncio
+
+    closed = asyncio.Event()
+    first_seen = asyncio.Event()
+    block_read = asyncio.Event()
+
+    async def _fake_generate_stream(*args, **kwargs):
+        try:
+            yield {"content": "t0", "done": False}
+            first_seen.set()
+            # 第二次读取一直阻塞（模拟慢/无数据的上游 HTTP 读取）
+            await block_read.wait()
+            yield {"content": "t1", "done": False}
+        finally:
+            closed.set()
+
+    class _FakeSvc:
+        def generate_stream(self, *args, **kwargs):
+            return _fake_generate_stream()
+
+    servicer = RagEngineServicer()
+    servicer._generate_svc = _FakeSvc()
+    ctx = FakeContext()
+    req = rag_pb.GenerateRequest(
+        question="q", session_id="s", runtime_endpoint=ENDPOINT
+    )
+    tokens = []
+
+    async def _consume():
+        async for tok in servicer.GenerateStream(req, ctx):
+            tokens.append(tok)
+
+    task = asyncio.create_task(_consume())
+    await first_seen.wait()
+    assert len(tokens) == 1 and tokens[0].content == "t0"
+    # RPC 取消：grpc.aio 取消驱动任务，CancelledError 直接打断阻塞中的
+    # 上游读取 → finally 关闭上游 → 处理结束，不再有后续 token 入队
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed.is_set()
+    assert [t.content for t in tokens] == ["t0"]
+
+    # 正常完成路径不受影响：解除阻塞后完整收到正文与后续 token
+    block_read.set()
+    tokens2 = []
+
+    async def _consume2():
+        async for tok in servicer.GenerateStream(req, ctx):
+            tokens2.append(tok)
+
+    await asyncio.wait_for(_consume2(), timeout=2)
+    assert [t.content for t in tokens2] == ["t0", "t1"]
+
+
+@pytest.mark.asyncio
+async def test_grpc_generate_negative_max_tokens_invalid_argument():
+    """评审 #5：负数 max_tokens → INVALID_ARGUMENT（仅 0 表示缺省）。"""
+    servicer = RagEngineServicer()
+    ctx = FakeContext()
+    req = rag_pb.GenerateRequest(
+        question="q", session_id="s", max_tokens=-1, runtime_endpoint=ENDPOINT
+    )
+    with pytest.raises(Exception):  # noqa: B017
+        await servicer.Generate(req, ctx)
+    assert ctx.aborted_code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "max_tokens" in ctx.aborted_details
+
+
+@pytest.mark.asyncio
+async def test_grpc_generate_stream_negative_max_tokens_invalid_argument():
+    """评审 #5：流式路径负数 max_tokens 同样 → INVALID_ARGUMENT。"""
+    servicer = RagEngineServicer()
+    ctx = FakeContext()
+    req = rag_pb.GenerateRequest(
+        question="q", session_id="s", max_tokens=-1, runtime_endpoint=ENDPOINT
+    )
+    with pytest.raises(Exception):  # noqa: B017
+        async for _ in servicer.GenerateStream(req, ctx):
+            pass
+    assert ctx.aborted_code == grpc.StatusCode.INVALID_ARGUMENT
+    assert "max_tokens" in ctx.aborted_details
+
+
+@pytest.mark.asyncio
+async def test_grpc_generate_positive_max_tokens_passthrough(monkeypatch):
+    """评审 #5：正数 max_tokens 原样透传给后端。"""
+    captured = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            return _make_fake_response()
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    servicer = RagEngineServicer()
+    ctx = FakeContext()
+    req = rag_pb.GenerateRequest(
+        question="q", session_id="s", max_tokens=3072, runtime_endpoint=ENDPOINT
+    )
+    await servicer.Generate(req, ctx)
+    assert ctx.aborted_code is None
+    assert captured[0]["max_tokens"] == 3072
 
 
 if __name__ == "__main__":

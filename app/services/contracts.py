@@ -113,7 +113,7 @@ class RagEngineClientProtocol(Protocol):
         context: list[dict[str, Any]],
         history: list[dict[str, str]],
         inference_service_name: str = "",
-        max_tokens: int = 2048,
+        max_tokens: int = 0,
         runtime_endpoint: str = "",
     ) -> dict[str, Any]:
         """Call rag-engine Generate RPC.
@@ -132,7 +132,9 @@ class RagEngineClientProtocol(Protocol):
                                     before calling rag-engine).
             inference_service_name: vLLM service name; empty uses the default
                                     model (rag-engine ``settings.vllm_model``).
-            max_tokens:             Max completion tokens.
+            max_tokens:             Max completion tokens; ``0`` (default)
+                                    means no cap — rag-engine omits the
+                                    parameter and the LLM backend decides.
 
         Returns:
             Dict with keys: answer (str), input_tokens (int),
@@ -148,7 +150,7 @@ class RagEngineClientProtocol(Protocol):
         context: list[dict[str, Any]],
         history: list[dict[str, str]],
         inference_service_name: str = "",
-        max_tokens: int = 2048,
+        max_tokens: int = 0,
         runtime_endpoint: str = "",
     ) -> AsyncIterator[dict[str, Any]]:
         """Call rag-engine GenerateStream RPC; async-iterate tokens.

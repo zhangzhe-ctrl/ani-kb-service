@@ -25,6 +25,7 @@ the FastAPI loop responsive).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ import re
 import threading
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import TYPE_CHECKING, TypedDict
 
 import grpc
@@ -60,8 +62,8 @@ DEFAULT_PARSE_CHUNK_SIZE = 1024
 # download URLs. gRPC client deadline will still apply as an outer bound.
 DOWNLOAD_TIMEOUT_SECONDS = 120.0
 
-# Default completion budget when the caller sends max_tokens=0.
-DEFAULT_MAX_TOKENS = 2048
+# max_tokens=0 (unset) means "no completion cap" — the LLM backend (vLLM)
+# decides how many tokens to generate for each call.
 
 # Markdown image references carrying a raw ``image://`` URL. In the current
 # object model ``object_id`` is ``{bucket}/{key}`` (contains ``/``), so the
@@ -105,8 +107,37 @@ def _to_dicts(
         {"role": m.role, "content": m.content}
         for m in request.history
     ]
-    max_tokens = request.max_tokens or DEFAULT_MAX_TOKENS
+    # 0 = unset → no completion cap; the LLM backend decides (caller may
+    # override by sending a positive max_tokens).
+    max_tokens = request.max_tokens
     return context_dicts, history_dicts, max_tokens
+
+
+# Time shaved off the caller's gRPC deadline before handing it to the
+# generate service — covers transmitting the answer back over gRPC.
+RPC_DEADLINE_RESERVE_SECONDS = 2.0
+
+
+async def _rpc_time_remaining(context: grpc.aio.ServicerContext) -> float | None:
+    """Caller's remaining gRPC deadline minus a transmission reserve.
+
+    Handles both sync and coroutine ``time_remaining`` implementations and
+    contexts without the method (tests). Returns ``None`` when the RPC
+    carries no deadline — the generate service then falls back to its
+    internal budget (review PR#9 复审 #2).
+    """
+    fn = getattr(context, "time_remaining", None)
+    if not callable(fn):
+        return None
+    try:
+        value = fn()
+        if inspect.isawaitable(value):
+            value = await value
+    except Exception:  # noqa: BLE001 — deadline query is best-effort
+        return None
+    if value is None or value <= RPC_DEADLINE_RESERVE_SECONDS:
+        return None
+    return value - RPC_DEADLINE_RESERVE_SECONDS
 
 
 class RagEngineServicer(rag_grpc.RagEngineServicer):
@@ -345,6 +376,12 @@ class RagEngineServicer(rag_grpc.RagEngineServicer):
                 "runtime_endpoint is required (R4-b: no server fallback)",
             )
             return  # type: ignore[return-value]
+        if request.max_tokens < 0:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "max_tokens must be >= 0 (0 = unset, the LLM backend decides)",
+            )
+            return  # type: ignore[return-value]
 
         svc = self._get_generate_svc()
         context_dicts, history_dicts, max_tokens = _to_dicts(request)
@@ -359,6 +396,7 @@ class RagEngineServicer(rag_grpc.RagEngineServicer):
                 request.inference_service_name,
                 max_tokens,
                 request.runtime_endpoint,
+                await _rpc_time_remaining(context),
             )
         except MissingRuntimeEndpoint as exc:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
@@ -396,8 +434,9 @@ class RagEngineServicer(rag_grpc.RagEngineServicer):
         ``stream_options={"include_usage": True}`` so the last chunk carries
         usage. Event sequence: token* → done.
 
-        P4: The synchronous ``generate_stream`` generator is iterated in a
-        worker thread to avoid blocking the aio event loop.
+        ``generate_stream`` is an async generator over the async openai HTTP
+        stream and is awaited directly on the event loop (review PR#9
+        复审 #4: cancellation interrupts a blocked upstream read).
 
         R4-b fail-fast: ``runtime_endpoint`` is mandatory (no server-side
         fallback endpoint) → INVALID_ARGUMENT when missing.
@@ -408,22 +447,26 @@ class RagEngineServicer(rag_grpc.RagEngineServicer):
                 "runtime_endpoint is required (R4-b: no server fallback)",
             )
             return  # type: ignore[return-value]
+        if request.max_tokens < 0:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "max_tokens must be >= 0 (0 = unset, the LLM backend decides)",
+            )
+            return  # type: ignore[return-value]
 
         svc = self._get_generate_svc()
         context_dicts, history_dicts, max_tokens = _to_dicts(request)
 
-        # P4: The synchronous ``generate_stream`` generator is iterated in a
-        # worker thread to avoid blocking the aio event loop. Tokens are
-        # relayed back via an asyncio.Queue using call_soon_threadsafe so the
-        # event loop is never blocked on queue.get.
-        loop = asyncio.get_running_loop()
-        token_queue: asyncio.Queue[dict | None] = asyncio.Queue()
-        generation_error: Exception | None = None
-
-        def _run_stream() -> None:
-            nonlocal generation_error
-            try:
-                for token in svc.generate_stream(
+        # P4→复审#4: ``generate_stream`` is now an async generator over the
+        # async openai HTTP stream, so it is awaited directly on the event
+        # loop (no worker thread). RPC cancellation closes this handler
+        # generator; ``aclosing`` forwards the close into the service
+        # generator whose ``finally`` closes the upstream response — a
+        # blocked upstream read is cancelled directly instead of continuing
+        # in the background.
+        try:
+            async with aclosing(
+                svc.generate_stream(
                     request.question,
                     request.session_id,
                     context_dicts,
@@ -431,49 +474,18 @@ class RagEngineServicer(rag_grpc.RagEngineServicer):
                     request.inference_service_name,
                     max_tokens,
                     request.runtime_endpoint,
-                ):
-                    loop.call_soon_threadsafe(token_queue.put_nowait, token)
-            except Exception as exc:  # noqa: BLE001
-                generation_error = exc
-            finally:
-                loop.call_soon_threadsafe(token_queue.put_nowait, None)  # sentinel
-
-        thread = threading.Thread(target=_run_stream, daemon=True)
-        thread.start()
-
-        try:
-            while True:
-                item = await token_queue.get()
-                if item is None:
-                    break
-                yield rag_pb.GenerateToken(
-                    content=item.get("content", ""),
-                    done=item.get("done", False),
-                    input_tokens=item.get("input_tokens", 0),
-                    output_tokens=item.get("output_tokens", 0),
                 )
-            # Worker thread ended — check if it was due to an error.
-            if generation_error is not None:
-                if isinstance(generation_error, MissingRuntimeEndpoint):
-                    await context.abort(
-                        grpc.StatusCode.INVALID_ARGUMENT, str(generation_error)
+            ) as gen:
+                async for token in gen:
+                    yield rag_pb.GenerateToken(
+                        content=token.get("content", ""),
+                        done=token.get("done", False),
+                        input_tokens=token.get("input_tokens", 0),
+                        output_tokens=token.get("output_tokens", 0),
                     )
-                    return  # type: ignore[return-value]
-                if isinstance(generation_error, TimeoutError):
-                    await context.abort(
-                        grpc.StatusCode.DEADLINE_EXCEEDED, "LLM timed out"
-                    )
-                    return  # type: ignore[return-value]
-                elif isinstance(generation_error, RuntimeError):
-                    await context.abort(
-                        grpc.StatusCode.UNAVAILABLE, str(generation_error)
-                    )
-                    return  # type: ignore[return-value]
-                else:
-                    await context.abort(
-                        grpc.StatusCode.INTERNAL, str(generation_error)
-                    )
-                    return  # type: ignore[return-value]
+        except MissingRuntimeEndpoint as exc:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+            return  # type: ignore[return-value]
         except TimeoutError as exc:
             logger.warning("rag-engine GenerateStream LLM timeout: %s", exc)
             await context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "LLM timed out")
