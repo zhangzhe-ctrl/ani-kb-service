@@ -419,6 +419,8 @@ class RagEngineServicer(rag_grpc.RagEngineServicer):
             input_tokens=result["input_tokens"],
             output_tokens=result["output_tokens"],
             session_id=result["session_id"],
+            reasoning=result.get("reasoning", ""),
+            finish_reason=result.get("finish_reason", ""),
         )
 
     # ── GenerateStream RPC (Plan §2.4) ─────────────────────────────────────
@@ -482,6 +484,8 @@ class RagEngineServicer(rag_grpc.RagEngineServicer):
                         done=token.get("done", False),
                         input_tokens=token.get("input_tokens", 0),
                         output_tokens=token.get("output_tokens", 0),
+                        reasoning=token.get("reasoning", ""),
+                        finish_reason=token.get("finish_reason", ""),
                     )
         except MissingRuntimeEndpoint as exc:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))

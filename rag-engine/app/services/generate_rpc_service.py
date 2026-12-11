@@ -45,6 +45,7 @@ from typing import Any, NoReturn
 
 from app.core.config import settings
 from app.core.endpoints import resolve_runtime_base
+from app.services.thinking import ThinkingSplitter, reasoning_field, split_thinking
 
 logger = logging.getLogger(__name__)
 
@@ -675,8 +676,14 @@ class GenerateRPCService:
         max_tokens: int,
         model: str = "",
         deadline: float | None = None,
-    ) -> tuple[str, int, int]:
+    ) -> tuple[str, str, int, int, str]:
         """Make a single LLM call, sharing the end-to-end deadline budget.
+
+        Returns:
+            ``(answer, reasoning, input_tokens, output_tokens, finish_reason)``.
+            ``answer`` never contains the `` thinking`` block; ``reasoning`` is
+            empty when the model does not think. ``finish_reason`` is the
+            backend choice finish_reason ("stop" / "length"), "" when absent.
 
         Args:
             client: OpenAI-compatible client (base_url bound to the KB's
@@ -733,14 +740,24 @@ class GenerateRPCService:
                 )
 
         answer = ""
+        raw_reasoning = ""
+        finish_reason = ""
         if response.choices:
-            answer = response.choices[0].message.content or ""
+            choice = response.choices[0]
+            message = choice.message
+            answer = message.content or ""
+            raw_reasoning = reasoning_field(message)
+            finish_reason = (
+                choice.finish_reason
+                if isinstance(choice.finish_reason, str) else ""
+            )
+        answer, reasoning = split_thinking(answer, raw_reasoning)
         input_tokens = 0
         output_tokens = 0
         if response.usage:
             input_tokens = response.usage.prompt_tokens or 0
             output_tokens = response.usage.completion_tokens or 0
-        return answer, input_tokens, output_tokens
+        return answer, reasoning, input_tokens, output_tokens, finish_reason
 
     @staticmethod
     def _create_once(client: Any, kwargs: dict[str, Any]) -> Any:
@@ -836,27 +853,33 @@ class GenerateRPCService:
             messages = self._build_initial_messages(
                 question, "", trimmed_history
             )
-            answer, input_tokens, output_tokens = self._call_llm(
-                client, messages, max_tokens,
-                model=inference_service_name,
-                deadline=deadline,
+            answer, reasoning, input_tokens, output_tokens, finish = (
+                self._call_llm(
+                    client, messages, max_tokens,
+                    model=inference_service_name,
+                    deadline=deadline,
+                )
             )
             return {
                 "answer": answer,
+                "reasoning": reasoning,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "session_id": session_id,
+                "finish_reason": finish,
             }
 
         # First round: QA call with the first context segment.
-        answer, input_tokens, output_tokens = self._call_llm(
-            client,
-            self._build_initial_messages(
-                question, segments[0], trimmed_history
-            ),
-            max_tokens,
-            model=inference_service_name,
-            deadline=deadline,
+        answer, reasoning, input_tokens, output_tokens, finish = (
+            self._call_llm(
+                client,
+                self._build_initial_messages(
+                    question, segments[0], trimmed_history
+                ),
+                max_tokens,
+                model=inference_service_name,
+                deadline=deadline,
+            )
         )
 
         # Refine rounds: for each subsequent segment, refine the answer.
@@ -889,23 +912,35 @@ class GenerateRPCService:
                 )
                 segment, tail = parts[0], parts[1:]
                 pending[:0] = tail
-            answer, in_tok, out_tok = self._call_llm(
-                client,
-                self._build_refine_messages(
-                    question, segment, carried_answer, refine_history
-                ),
-                max_tokens,
-                model=inference_service_name,
-                deadline=deadline,
+            answer, round_reasoning, in_tok, out_tok, round_finish = (
+                self._call_llm(
+                    client,
+                    self._build_refine_messages(
+                        question, segment, carried_answer, refine_history
+                    ),
+                    max_tokens,
+                    model=inference_service_name,
+                    deadline=deadline,
+                )
             )
+            if round_finish == "length":
+                # Any truncated round means the overall result is truncated.
+                finish = "length"
+            if round_reasoning:
+                reasoning = (
+                    f"{reasoning}\n\n{round_reasoning}" if reasoning
+                    else round_reasoning
+                )
             input_tokens += in_tok
             output_tokens += out_tok
 
         return {
             "answer": answer,
+            "reasoning": reasoning,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "session_id": session_id,
+            "finish_reason": finish,
         }
 
     async def generate_stream(
@@ -933,10 +968,19 @@ class GenerateRPCService:
         cannot do that.
 
         Yields dict events:
-          ``{"content": str, "done": False}`` for each token chunk.
-          ``{"content": "", "done": True, "input_tokens": int, "output_tokens": int}``
-          as the final event (usage from the last chunk via
-          ``stream_options={"include_usage": True}``).
+          ``{"content": str, "reasoning": "", "done": False}`` for an answer
+          token chunk, or ``{"content": "", "reasoning": str, "done": False}``
+          for a reasoning (thinking) chunk — always exactly one of the two.
+          ``{"content": "", "reasoning": "", "done": True, "input_tokens": int,
+          "output_tokens": int, "finish_reason": str}`` as the final event
+          (usage from the last chunk via ``stream_options={"include_usage": True}``;
+          ``finish_reason`` is the backend choice finish_reason, "stop" on a
+          natural end, "length" when truncated).
+
+        Reasoning is normalized across model families: a dedicated
+        ``delta.reasoning_content`` channel is forwarded as-is, while an inline
+        `` thinking...</think>`` block in ``delta.content`` is split out (tags may
+        span chunks).
 
         ``max_tokens=0`` (default) means no completion cap — the parameter
         is omitted from the API call and the LLM backend decides; a positive
@@ -982,14 +1026,40 @@ class GenerateRPCService:
         # early termination (RPC cancelled / consumer abandons iteration
         # raises GeneratorExit here). The openai SDK otherwise leaves the
         # httpx response to GC.
+        splitter = ThinkingSplitter()
+        usage: dict | None = None
+        finish_reason = ""
         try:
             async for chunk in stream:
-                if chunk.choices and chunk.choices[0].delta.content:
-                    yield {"content": chunk.choices[0].delta.content, "done": False}
+                if chunk.choices:
+                    choice = chunk.choices[0]
+                    delta = choice.delta
+                    if isinstance(choice.finish_reason, str) and choice.finish_reason:
+                        # The last non-empty finish_reason wins ("stop"/"length").
+                        finish_reason = choice.finish_reason
+                    reasoning_delta = reasoning_field(delta)
+                    if reasoning_delta:
+                        yield {
+                            "content": "",
+                            "reasoning": reasoning_delta,
+                            "done": False,
+                        }
+                    if delta.content:
+                        split_reasoning, split_content = splitter.feed(delta.content)
+                        if split_reasoning:
+                            yield {
+                                "content": "",
+                                "reasoning": split_reasoning,
+                                "done": False,
+                            }
+                        if split_content:
+                            yield {
+                                "content": split_content,
+                                "reasoning": "",
+                                "done": False,
+                            }
                 if chunk.usage:
-                    yield {
-                        "content": "",
-                        "done": True,
+                    usage = {
                         "input_tokens": chunk.usage.prompt_tokens or 0,
                         "output_tokens": chunk.usage.completion_tokens or 0,
                     }
@@ -1002,3 +1072,20 @@ class GenerateRPCService:
                         await outcome
                 except Exception:  # noqa: BLE001 — best-effort close
                     pass
+
+        # Emit text still held back (e.g. an unterminated think block or a
+        # partial tag prefix) before the terminal event.
+        tail_reasoning, tail_content = splitter.flush()
+        if tail_reasoning:
+            yield {"content": "", "reasoning": tail_reasoning, "done": False}
+        if tail_content:
+            yield {"content": tail_content, "reasoning": "", "done": False}
+        if usage is not None:
+            yield {
+                "content": "",
+                "reasoning": "",
+                "done": True,
+                "input_tokens": usage["input_tokens"],
+                "output_tokens": usage["output_tokens"],
+                "finish_reason": finish_reason,
+            }

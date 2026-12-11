@@ -109,11 +109,25 @@ message GenerateResponse {
   int32  input_tokens  = 2;
   int32  output_tokens = 3;
   string session_id    = 4;
+  // Reasoning (thinking) text, normalized by rag-engine: either the model's
+  // dedicated reasoning channel or the first  thinking...</think> block of
+  // the answer. Empty when the model does not think. Never part of `answer`.
+  string reasoning     = 5;
+  // Backend finish_reason for the completion: "stop" = natural end, "length"
+  // = truncated because the generation budget (max_tokens / model context)
+  // ran out. Empty when the backend does not report one.
+  string finish_reason = 6;
 }
 
 message GenerateToken {
-  string content      = 1;
+  string content      = 1;   // incremental answer text
   bool   done         = 2;
   int32  input_tokens  = 3;
   int32  output_tokens = 4;
+  // Incremental reasoning text. Mutually exclusive with `content`: a chunk
+  // carries either answer text or reasoning text, never both.
+  string reasoning     = 5;
+  // Only meaningful on the terminal (done=true) event: the backend
+  // finish_reason ("stop" / "length"); empty when unknown.
+  string finish_reason = 6;
 }
