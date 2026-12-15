@@ -107,7 +107,7 @@ kubectl --context "$KB_CONTEXT" -n <ns> rollout status deployment/rag-engine --t
 kubectl --context "$KB_CONTEXT" -n <ns> logs deployment/kb-service --tail=100
 ```
 
-- 探针语义：`startupProbe`（`/health`，60×3s）覆盖启动期连接 PG/Milvus/RustFS/NATS 的耗时；`/readyz` 仅以数据库连接池 + outbox dispatcher + gRPC server 门控流量，NATS / rag-engine / Milvus / RustFS 的不可用是设计内降级，只反映在 `dependencies` 字段。
+- 探针语义：`startupProbe`（`/health`，60×3s）覆盖启动期连接 PG/Milvus/RustFS/NATS 的耗时；`/readyz` 仅以数据库连接池 + outbox dispatcher + gRPC server 门控流量，满足时返回 HTTP 200，否则返回 HTTP 503。NATS / rag-engine / Milvus / RustFS 的不可用是设计内降级，只反映在 `dependencies` 字段。
 - 验证数据链路：经 governance 发起一次知识库查询（governance 未接线时先在 governance Deployment 注入 `KB_SERVICE_GRPC_ADDR` 并重启）；确认文档上传后 `parse_status` 由 pending 变为完成（NATS outbox → parse consumer → rag-engine）。
 - 更新 ConfigMap 或 Secret 后重启 Deployment 以加载新配置。
 

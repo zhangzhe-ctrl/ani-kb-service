@@ -123,7 +123,7 @@ async def test_readyz_degraded_when_any_core_gate_missing(monkeypatch, broken):
 
     resp = await _get("/readyz")
 
-    assert resp.status_code == 200
+    assert resp.status_code == 503
     assert resp.json()["status"] == "degraded"
 
 

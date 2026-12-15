@@ -43,7 +43,7 @@ ANI 平台的知识库领域服务：管理知识库（KB）、文档与解析�
 asyncpg 连接池、Valkey 客户端、Milvus 客户端均按所属循环分别创建，**不可跨循环复用**——
 详见 [main.py](main.py) 的启动顺序说明。
 
-`/readyz` 的放行条件是 `db` + `outbox_dispatcher` + `grpc` 三项；NATS、Valkey、rag-engine、
+`/readyz` 的放行条件是 `db` + `outbox_dispatcher` + `grpc` 三项，满足时返回 HTTP 200，否则返回 HTTP 503；NATS、Valkey、rag-engine、
 Milvus、RustFS 只作为依赖健康上报，**不参与放行判定**（其不可用属设计内降级，见
 [docs/specs/observability.md](docs/specs/observability.md)）。
 

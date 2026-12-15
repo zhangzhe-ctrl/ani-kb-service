@@ -31,7 +31,7 @@ from typing import Any
 import asyncpg
 import grpc
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
 # Make both the kb-service package root (for `app.*` imports) and the
 # generated stubs root (for top-level `common.v1` / `kb.v1` imports used by
@@ -646,7 +646,7 @@ async def health():
 
 
 @app.get("/readyz")
-async def readyz():
+async def readyz(response: Response):
     # US-010: readiness reflects DB pools + outbox dispatcher + cache availability.
     # session_cache is best-effort (Query degrades to DB-only), so it does not
     # gate readiness — reported for observability but not required for "ok".
@@ -673,6 +673,7 @@ async def readyz():
     dependencies = await _probe_dependencies()
     # Gating: only db + outbox dispatcher + gRPC server gate the "ok" status.
     ok = ready["db"] and ready["outbox_dispatcher"] and ready["grpc"]
+    response.status_code = 200 if ok else 503
     return {
         "status": "ok" if ok else "degraded",
         "components": ready,
