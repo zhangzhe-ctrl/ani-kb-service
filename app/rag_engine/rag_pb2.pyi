@@ -111,25 +111,33 @@ class ChatMessage(_message.Message):
     def __init__(self, role: _Optional[str] = ..., content: _Optional[str] = ...) -> None: ...
 
 class GenerateResponse(_message.Message):
-    __slots__ = ("answer", "input_tokens", "output_tokens", "session_id")
+    __slots__ = ("answer", "input_tokens", "output_tokens", "session_id", "reasoning", "finish_reason")
     ANSWER_FIELD_NUMBER: _ClassVar[int]
     INPUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
     SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    REASONING_FIELD_NUMBER: _ClassVar[int]
+    FINISH_REASON_FIELD_NUMBER: _ClassVar[int]
     answer: str
     input_tokens: int
     output_tokens: int
     session_id: str
-    def __init__(self, answer: _Optional[str] = ..., input_tokens: _Optional[int] = ..., output_tokens: _Optional[int] = ..., session_id: _Optional[str] = ...) -> None: ...
+    reasoning: str
+    finish_reason: str
+    def __init__(self, answer: _Optional[str] = ..., input_tokens: _Optional[int] = ..., output_tokens: _Optional[int] = ..., session_id: _Optional[str] = ..., reasoning: _Optional[str] = ..., finish_reason: _Optional[str] = ...) -> None: ...
 
 class GenerateToken(_message.Message):
-    __slots__ = ("content", "done", "input_tokens", "output_tokens")
+    __slots__ = ("content", "done", "input_tokens", "output_tokens", "reasoning", "finish_reason")
     CONTENT_FIELD_NUMBER: _ClassVar[int]
     DONE_FIELD_NUMBER: _ClassVar[int]
     INPUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    REASONING_FIELD_NUMBER: _ClassVar[int]
+    FINISH_REASON_FIELD_NUMBER: _ClassVar[int]
     content: str
     done: bool
     input_tokens: int
     output_tokens: int
-    def __init__(self, content: _Optional[str] = ..., done: _Optional[bool] = ..., input_tokens: _Optional[int] = ..., output_tokens: _Optional[int] = ...) -> None: ...
+    reasoning: str
+    finish_reason: str
+    def __init__(self, content: _Optional[str] = ..., done: _Optional[bool] = ..., input_tokens: _Optional[int] = ..., output_tokens: _Optional[int] = ..., reasoning: _Optional[str] = ..., finish_reason: _Optional[str] = ...) -> None: ...

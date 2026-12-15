@@ -871,6 +871,7 @@ async def test_generate_stream_yields_tokens_then_done(monkeypatch):
     class _FakeChoice:
         def __init__(self, content):
             self.delta = _FakeDelta(content)
+            self.finish_reason = None
 
     class _FakeChunk:
         def __init__(self, choices=None, usage=None):
@@ -1788,6 +1789,248 @@ async def test_grpc_generate_positive_max_tokens_passthrough(monkeypatch):
     assert ctx.aborted_code is None
     assert captured[0]["max_tokens"] == 3072
 
+
+
+# ── Reasoning (thinking) normalization ─────────────────────────────────────
+
+_OPEN = "<" + "think" + ">"
+_CLOSE = "<" + "/" + "think" + ">"
+
+
+def test_split_thinking_inline_block():
+    """Inline think block is split out; answer stays clean."""
+    from app.services.thinking import split_thinking
+
+    answer, reasoning = split_thinking(f"{_OPEN}let me think{_CLOSE}the answer")
+    assert answer == "the answer"
+    assert reasoning == "let me think"
+
+
+def test_split_thinking_prefers_dedicated_channel():
+    """reasoning_content wins; any inline block is still stripped."""
+    from app.services.thinking import split_thinking
+
+    answer, reasoning = split_thinking(f"{_OPEN}inline{_CLOSE}answer", "channel")
+    assert answer == "answer"
+    assert reasoning == "channel"
+
+
+def test_split_thinking_plain_text_unchanged():
+    """No think block → answer untouched, empty reasoning."""
+    from app.services.thinking import split_thinking
+
+    assert split_thinking("just an answer") == ("just an answer", "")
+
+
+def test_thinking_splitter_handles_tags_split_across_chunks():
+    """A tag split over chunks is buffered, not leaked as content."""
+    from app.services.thinking import ThinkingSplitter
+
+    splitter = ThinkingSplitter()
+    events = []
+    for piece in ["<th", "ink>", "rea", "son", "</thi", "nk>", "ans"]:
+        events.append(splitter.feed(piece))
+    events.append(splitter.flush())
+    reasoning = "".join(r for r, _ in events)
+    content = "".join(c for _, c in events)
+    assert reasoning == "reason"
+    assert content == "ans"
+
+
+def test_thinking_splitter_unterminated_block_is_reasoning():
+    """An opening tag with no closing tag stays reasoning to the end."""
+    from app.services.thinking import ThinkingSplitter
+
+    splitter = ThinkingSplitter()
+    first = splitter.feed(f"{_OPEN}still thinking")
+    tail = splitter.flush()
+    assert "".join(first) + "".join(tail) == "still thinking"
+
+
+def test_thinking_splitter_only_first_block():
+    """Later think tags in the answer are kept as literal answer text."""
+    from app.services.thinking import ThinkingSplitter
+
+    splitter = ThinkingSplitter()
+    reasoning, content = splitter.feed(
+        f"{_OPEN}one{_CLOSE}a {_OPEN}two{_CLOSE}b"
+    )
+    assert reasoning == "one"
+    assert content == f"a {_OPEN}two{_CLOSE}b"
+
+
+@pytest.mark.asyncio
+async def test_generate_stream_reasoning_content_channel(monkeypatch):
+    """delta.reasoning_content → reasoning events, content stays answer."""
+    svc = GenerateRPCService()
+
+    class _FakeDelta:
+        def __init__(self, content=None, reasoning_content=None):
+            self.content = content
+            self.reasoning_content = reasoning_content
+
+    class _FakeChoice:
+        def __init__(self, delta):
+            self.delta = delta
+            self.finish_reason = None
+
+    class _FakeChunk:
+        def __init__(self, choices=None, usage=None):
+            self.choices = choices
+            self.usage = usage
+
+    chunks = [
+        _FakeChunk(choices=[_FakeChoice(_FakeDelta(reasoning_content="think1"))]),
+        _FakeChunk(choices=[_FakeChoice(_FakeDelta(reasoning_content="think2"))]),
+        _FakeChunk(choices=[_FakeChoice(_FakeDelta(content="answer"))]),
+        _FakeChunk(usage=MagicMock(prompt_tokens=3, completion_tokens=4)),
+    ]
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return iter(chunks)
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    events = [e async for e in svc.generate_stream("q", "s", [], [], runtime_endpoint=ENDPOINT)]
+    assert [e["reasoning"] for e in events[:-1]] == ["think1", "think2", ""]
+    assert [e["content"] for e in events[:-1]] == ["", "", "answer"]
+    assert events[-1]["done"] is True
+
+
+@pytest.mark.asyncio
+async def test_generate_stream_splits_inline_think_tags(monkeypatch):
+    """Inline think tags in delta.content are split across the two channels."""
+    svc = GenerateRPCService()
+
+    class _FakeDelta:
+        def __init__(self, content):
+            self.content = content
+
+    class _FakeChoice:
+        def __init__(self, content):
+            self.delta = _FakeDelta(content)
+            self.finish_reason = None
+
+    class _FakeChunk:
+        def __init__(self, choices=None, usage=None):
+            self.choices = choices
+            self.usage = usage
+
+    chunks = [
+        _FakeChunk(choices=[_FakeChoice(f"{_OPEN}thinking")]),
+        _FakeChunk(choices=[_FakeChoice(f"{_CLOSE}the answer")]),
+    ]
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return iter(chunks)
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    events = [e async for e in svc.generate_stream("q", "s", [], [], runtime_endpoint=ENDPOINT)]
+    assert "".join(e["reasoning"] for e in events) == "thinking"
+    assert "".join(e["content"] for e in events) == "the answer"
+
+
+def test_generate_returns_reasoning(monkeypatch):
+    """Non-streaming generate surfaces reasoning separately from the answer."""
+    svc = GenerateRPCService()
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return _make_fake_response(
+                answer=f"{_OPEN}why{_CLOSE}because",
+            )
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    result = svc.generate("q", "s", [], [], runtime_endpoint=ENDPOINT)
+    assert result["answer"] == "because"
+    assert result["reasoning"] == "why"
+
+
+def test_refine_round_feeds_answer_without_reasoning(monkeypatch):
+    """Refine rounds get the stripped answer, never the think block."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "vllm_context_window", 4096)
+    svc = GenerateRPCService()
+    captured = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured.append(kwargs)
+            return _make_fake_response(answer=f"{_OPEN}r{_CLOSE}clean")
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    result = svc.generate("q", "s", [{"content": "x" * 20000}], [], runtime_endpoint=ENDPOINT)
+    assert len(captured) > 1
+    refine_system = captured[1]["messages"][0]["content"]
+    assert _OPEN not in refine_system
+    assert "clean" in refine_system
+    assert result["answer"] == "clean"
+
+
+@pytest.mark.asyncio
+async def test_grpc_generate_stream_emits_reasoning_field(monkeypatch):
+    """GenerateStream RPC fills GenerateToken.reasoning from the event."""
+    class _FakeDelta:
+        def __init__(self, content=None, reasoning_content=None):
+            self.content = content
+            self.reasoning_content = reasoning_content
+
+    class _FakeChoice:
+        def __init__(self, delta):
+            self.delta = delta
+            self.finish_reason = None
+
+    class _FakeChunk:
+        def __init__(self, choices=None, usage=None):
+            self.choices = choices
+            self.usage = usage
+
+    chunks = [
+        _FakeChunk(choices=[_FakeChoice(_FakeDelta(reasoning_content="why"))]),
+        _FakeChunk(choices=[_FakeChoice(_FakeDelta(content="answer"))]),
+        _FakeChunk(usage=MagicMock(prompt_tokens=1, completion_tokens=1)),
+    ]
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return iter(chunks)
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    servicer = RagEngineServicer()
+    ctx = FakeContext()
+    req = rag_pb.GenerateRequest(question="q", session_id="s", runtime_endpoint=ENDPOINT)
+    tokens = [tok async for tok in servicer.GenerateStream(req, ctx)]
+    assert [t.reasoning for t in tokens[:-1]] == ["why", ""]
+    assert [t.content for t in tokens[:-1]] == ["", "answer"]
+    assert tokens[-1].done is True
+
+
+@pytest.mark.asyncio
+async def test_grpc_generate_returns_reasoning_field(monkeypatch):
+    """Generate RPC fills GenerateResponse.reasoning."""
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            return _make_fake_response(
+                answer=f"{_OPEN}why{_CLOSE}answer",
+                input_tokens=2,
+                output_tokens=3,
+            )
+
+    _patch_openai(monkeypatch, _FakeCompletions)
+
+    servicer = RagEngineServicer()
+    ctx = FakeContext()
+    req = rag_pb.GenerateRequest(question="q", session_id="s", runtime_endpoint=ENDPOINT)
+    resp = await servicer.Generate(req, ctx)
+    assert resp.answer == "answer"
+    assert resp.reasoning == "why"
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
