@@ -144,7 +144,7 @@ SSL_CERT_FILE: /etc/ani-ca/ca.crt
 
 ```bash
 # 1. kb-service 就绪（pod 内或 NodePort）
-curl http://<kb-service>:8002/readyz        # 期望 200
+curl http://<kb-service>:8002/readyz        # 就绪返回 200，核心组件未就绪返回 503
 
 # 2. governance KB 路由
 TOKEN=$(curl -sS -X POST http://<console>:30080/api/v1/auth/password/login \
